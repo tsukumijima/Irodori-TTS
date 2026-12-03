@@ -29,6 +29,13 @@ from .quantization import (
     parse_quantization_metadata,
     unflatten_quantized_state_dict,
 )
+from .reading_lora import (
+    ExtraTextHLFn,
+    ExtraTextToMorasFn,
+    ReadingAccentLoRAAdapter,
+    ReadingSpan,
+    TextEncodeCallback,
+)
 from .rf import (
     TrajectoryObserver,
     VelocityFieldGuidance,
@@ -41,6 +48,7 @@ from .speaker_inversion import (
     speaker_token_limit,
 )
 from .text_normalization import normalize_text
+from .token_split import SPLIT_TOKENIZER_REPO
 from .tokenizer import PretrainedTextTokenizer
 from .watermark import SilentCipherWatermarker
 from .waveex import WaveExConfig
@@ -308,6 +316,10 @@ class RuntimeKey:
     enable_watermark: bool = False
     # CUDA SDPA backend flags are process-global; the most recently created runtime controls all runtimes.
     attention_backend: str = "auto"
+    # 推論時に低頻度な長トークンを避けて再分割する (sbintuitions/modernbert-ja-310m 向け)
+    split_rare_tokens: bool = True
+    # テキストエンコーダ用の読み・アクセント制御 LoRA (`adapter.safetensors`) のパス
+    reading_lora_adapter: str | None = None
 
 
 @dataclass(frozen=True)
@@ -429,6 +441,13 @@ class SamplingRequest:
     # True raises InputLimitExceededError when the predicted duration exceeds max_seconds
     # instead of silently truncating the speech.
     strict_duration_limit: bool = True
+    # 読み・アクセント制御 LoRA へ渡すスパン指定 (空または None なら原文のみ符号化)
+    reading_spans: tuple[ReadingSpan, ...] | None = None
+    # 要求単位での低頻度長トークン分割の明示切替 (None ならランタイム既定に従う)
+    use_rare_token_split: bool | None = None
+    # 境界スナップ時の補助読み・アクセント補完コールバック (省略時は組み込み仮名フォールバック)
+    reading_extra_text_to_moras: ExtraTextToMorasFn | None = None
+    reading_extra_text_hl: ExtraTextHLFn | None = None
 
 
 @dataclass
@@ -914,6 +933,7 @@ class InferenceRuntime:
         default_caption_max_len: int,
         max_encoded_context_tokens: int | None = None,
         default_max_ref_seconds: float = _LEGACY_MAX_REF_SECONDS,
+        reading_lora: ReadingAccentLoRAAdapter | None = None,
     ) -> None:
         self.key = key
         self.model_device = resolve_runtime_device(key.model_device)
@@ -927,6 +947,9 @@ class InferenceRuntime:
         self.default_text_max_len = default_text_max_len
         self.default_caption_max_len = default_caption_max_len
         self.default_max_ref_seconds = float(default_max_ref_seconds)
+        self.reading_lora = reading_lora
+        self._text_base_encoder_fn: TextEncodeCallback | None = None
+        self._text_lora_encoder_fn: TextEncodeCallback | None = None
         self._max_encoded_context_tokens: int | None = None
         self.set_max_encoded_context_tokens(max_encoded_context_tokens)
         self.watermarker = (
@@ -966,6 +989,23 @@ class InferenceRuntime:
             )
         self._max_encoded_context_tokens = max_tokens
 
+    def set_text_condition_encoders(
+        self,
+        *,
+        base_fn: TextEncodeCallback | None,
+        lora_fn: TextEncodeCallback | None,
+    ) -> None:
+        """
+        2パス結合エンコードで使うテキストエンコーダの高速実行コールバックを登録する。
+
+        Args:
+            base_fn (TextEncodeCallback | None): パス1 (LoRA OFF) の `text_norm` 適用済みエンコード関数
+            lora_fn (TextEncodeCallback | None): パス2 (LoRA ON) の `text_norm` 適用済みエンコード関数
+        """
+
+        self._text_base_encoder_fn = base_fn
+        self._text_lora_encoder_fn = lora_fn
+
     @property
     def sample_rate(self) -> int:
         """Return the waveform sample rate produced by the codec."""
@@ -999,20 +1039,32 @@ class InferenceRuntime:
             max_seconds=float(SamplingRequest.max_seconds),
         )
 
-    def count_input_tokens(self, text: str, caption: str | None = None) -> InputTokenCounts:
+    def count_input_tokens(
+        self,
+        text: str,
+        caption: str | None = None,
+        *,
+        use_rare_token_split: bool | None = None,
+    ) -> InputTokenCounts:
         """
         synthesize と同じ正規化・トークナイズで、本文とキャプションのトークン数を数える。
 
         Args:
             text (str): 合成する本文
             caption (str | None): VoiceDesign キャプション
+            use_rare_token_split (bool | None): 低頻度長トークン分割の明示指定 (None の場合は既定値に従う)
 
         Returns:
             InputTokenCounts: 本文とキャプションのトークン数 (BOS 込み)
         """
 
         normalized_text = normalize_text(str(text)).strip()
-        text_tokens = int(self.tokenizer.encode(normalized_text).shape[0])
+        text_tokens = int(
+            self.tokenizer.encode(
+                normalized_text,
+                use_rare_token_split=use_rare_token_split,
+            ).shape[0]
+        )
         caption_text = "" if caption is None else str(caption).strip()
         caption_tokens = 0
         if self.model_cfg.use_caption_condition and caption_text != "":
@@ -1120,6 +1172,19 @@ class InferenceRuntime:
                 f"text_vocab_size mismatch: checkpoint text_vocab_size={model_cfg.text_vocab_size} but tokenizer "
                 f"({model_cfg.text_tokenizer_repo}) vocab_size={tokenizer.vocab_size}."
             )
+        # しきい値は modernbert-ja-310m のスコア尺度で調整しているため、同トークナイザ採用モデルだけへ準備する
+        ## 起動時 OFF でも要求単位の `use_rare_token_split=True` へ応じられるよう、分割器自体は初期化して既定値だけを切り替える
+        if model_cfg.text_tokenizer_repo == SPLIT_TOKENIZER_REPO:
+            tokenizer.enable_rare_token_split(default_enabled=bool(key.split_rare_tokens))
+
+        reading_lora: ReadingAccentLoRAAdapter | None = None
+        if key.reading_lora_adapter is not None and model_cfg.use_pretrained_text_encoder:
+            reading_lora = ReadingAccentLoRAAdapter(
+                model,
+                tokenizer,
+                adapter_path=key.reading_lora_adapter,
+            )
+
         caption_tokenizer = None
         if model_cfg.use_caption_condition:
             caption_tokenizer_source, caption_tokenizer_is_local = _resolve_tokenizer_source(
@@ -1179,6 +1244,7 @@ class InferenceRuntime:
             default_text_max_len=default_text_max_len,
             default_caption_max_len=default_caption_max_len,
             default_max_ref_seconds=default_max_ref_seconds,
+            reading_lora=reading_lora,
         )
 
     def _validate_encoded_context_capacity(
@@ -2265,7 +2331,16 @@ class InferenceRuntime:
                 actual=caption_max_len,
                 limit=self.default_caption_max_len,
             )
-        token_counts = self.count_input_tokens(raw_text, req.caption if has_caption_text else None)
+        if req.use_rare_token_split is None:
+            token_counts = self.count_input_tokens(
+                raw_text, req.caption if has_caption_text else None
+            )
+        else:
+            token_counts = self.count_input_tokens(
+                raw_text,
+                req.caption if has_caption_text else None,
+                use_rare_token_split=req.use_rare_token_split,
+            )
         if token_counts.text_tokens > text_max_len:
             raise InputLimitExceededError(
                 name="text_tokens", actual=token_counts.text_tokens, limit=text_max_len
@@ -2367,12 +2442,66 @@ class InferenceRuntime:
             text_ids, text_mask = self.tokenizer.batch_encode(
                 [normalized_text] * num_candidates,
                 max_length=text_max_len,
+                use_rare_token_split=req.use_rare_token_split,
             )
             stage_sec = _measure_end(self.model_device, t0)
             stage_timings.append(("tokenize_text", stage_sec))
             _log(f"[runtime] tokenize_text: {stage_sec * 1000.0:.1f} ms")
             text_ids = text_ids.to(self.model_device)
             text_mask = text_mask.to(self.model_device)
+
+            text_state_override: torch.Tensor | None = None
+            text_mask_override: torch.Tensor | None = None
+            duration_text_state_override: torch.Tensor | None = None
+            duration_text_mask_override: torch.Tensor | None = None
+            if req.reading_spans and self.reading_lora is not None:
+                t0_reading = _measure_start(self.model_device)
+                encode_kwargs: dict[str, Any] = {
+                    "max_length": text_max_len,
+                    "pad_to_length": text_max_len,
+                    "use_rare_token_split": req.use_rare_token_split,
+                    "encode_base_fn": self._text_base_encoder_fn,
+                    "encode_lora_fn": self._text_lora_encoder_fn,
+                    "device": self.model_device,
+                }
+                if req.reading_extra_text_to_moras is not None:
+                    encode_kwargs["extra_text_to_moras"] = req.reading_extra_text_to_moras
+                if req.reading_extra_text_hl is not None:
+                    encode_kwargs["extra_text_hl"] = req.reading_extra_text_hl
+                two_pass = self.reading_lora.encode_two_pass_spliced(
+                    normalized_text,
+                    req.reading_spans,
+                    **encode_kwargs,
+                )
+                spliced_state = two_pass.spliced_state.to(
+                    device=self.model_device,
+                    dtype=self._model_dtype,
+                )
+                spliced_mask = two_pass.spliced_mask.to(device=self.model_device, dtype=torch.bool)
+                plain_state = two_pass.plain_state.to(
+                    device=self.model_device,
+                    dtype=self._model_dtype,
+                )
+                plain_mask = two_pass.plain_mask.to(device=self.model_device, dtype=torch.bool)
+                if num_candidates > 1:
+                    spliced_state = spliced_state.expand(num_candidates, -1, -1).contiguous()
+                    spliced_mask = spliced_mask.expand(num_candidates, -1).contiguous()
+                    plain_state = plain_state.expand(num_candidates, -1, -1).contiguous()
+                    plain_mask = plain_mask.expand(num_candidates, -1).contiguous()
+                text_state_override = spliced_state
+                text_mask_override = spliced_mask
+                duration_text_state_override = plain_state
+                duration_text_mask_override = plain_mask
+                reading_sec = _measure_end(self.model_device, t0_reading)
+                stage_timings.append(("encode_reading_spans", reading_sec))
+                _log(
+                    f"[runtime] encode_reading_spans: {reading_sec * 1000.0:.1f} ms "
+                    f"(applied_spans={len(two_pass.applied_spans)}, skipped_spans={len(two_pass.skipped_spans)})"
+                )
+                if len(two_pass.skipped_spans) > 0:
+                    messages.append(
+                        f"warning: {len(two_pass.skipped_spans)} reading span(s) exceeded max_text_len={text_max_len} and were skipped."
+                    )
             caption_ids = None
             caption_mask = None
             caption_state_override = None
@@ -2547,6 +2676,8 @@ class InferenceRuntime:
                     speaker_mask_override=speaker_mask_override,
                     caption_state_override=caption_state_override,
                     caption_mask_override=caption_mask_override,
+                    text_state_override=text_state_override,
+                    text_mask_override=text_mask_override,
                     speaker_uncond_mode=req.speaker_uncond_mode,
                 )
                 stage_sec = _measure_end(self.model_device, t0)
@@ -2561,9 +2692,14 @@ class InferenceRuntime:
                     has_speaker_duration = speaker_mask_override.any(dim=1)
                 elif self.model_cfg.use_speaker_condition_resolved and ref_mask is not None:
                     has_speaker_duration = ref_mask.any(dim=1)
+                duration_token_mask = (
+                    duration_text_mask_override
+                    if duration_text_mask_override is not None
+                    else text_mask
+                )
                 duration_features = build_duration_features(
                     [normalized_text] * num_candidates,
-                    token_counts=text_mask.sum(dim=1),
+                    token_counts=duration_token_mask.sum(dim=1),
                     max_text_len=text_max_len,
                     has_speaker=has_speaker_duration,
                 ).to(self.model_device)
@@ -2578,6 +2714,8 @@ class InferenceRuntime:
                     speaker_mask_override=speaker_mask_override,
                     caption_state_override=caption_state_override,
                     caption_mask_override=caption_mask_override,
+                    text_state_override=text_state_override,
+                    text_mask_override=text_mask_override,
                     speaker_uncond_mode=req.speaker_uncond_mode,
                 )
                 (
@@ -2588,6 +2726,13 @@ class InferenceRuntime:
                     _duration_caption_state,
                     _duration_caption_mask,
                 ) = encoded_conditions
+                # 読みスパン結合時はパス1の原文表現で長さ予測し、スパン展開による尺膨張を防ぐ
+                if (
+                    duration_text_state_override is not None
+                    and duration_text_mask_override is not None
+                ):
+                    duration_text_state = duration_text_state_override
+                    duration_text_mask = duration_text_mask_override
                 pred_log_frames = self.model.predict_duration_log_frames(
                     text_state=duration_text_state,
                     text_mask=duration_text_mask,
@@ -2642,7 +2787,7 @@ class InferenceRuntime:
                 messages.append(msg)
                 _log(msg)
                 # 固定 context 容量を持つ実装では、DurationPredictor の有無にかかわらず RF 前の条件検査が必要
-                if self._max_encoded_context_tokens is not None:
+                if self._max_encoded_context_tokens is not None or text_state_override is not None:
                     encoded_conditions = self.model.encode_conditions(
                         text_input_ids=text_ids,
                         text_mask=text_mask,
@@ -2654,6 +2799,8 @@ class InferenceRuntime:
                         speaker_mask_override=speaker_mask_override,
                         caption_state_override=caption_state_override,
                         caption_mask_override=caption_mask_override,
+                        text_state_override=text_state_override,
+                        text_mask_override=text_mask_override,
                         speaker_uncond_mode=req.speaker_uncond_mode,
                     )
             # TensorRT など固定コンテキスト容量を持つ実装では、K/V キャッシュや RF 本体へ入る前に超過を確定させる

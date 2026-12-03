@@ -1805,6 +1805,8 @@ class TextToLatentRFDiT(nn.Module):
         speaker_mask_override: torch.Tensor | None = None,
         caption_state_override: torch.Tensor | None = None,
         caption_mask_override: torch.Tensor | None = None,
+        text_state_override: torch.Tensor | None = None,
+        text_mask_override: torch.Tensor | None = None,
         speaker_uncond_mode: str = "mask",
         text_condition_dropout: torch.Tensor | None = None,
         speaker_condition_dropout: torch.Tensor | None = None,
@@ -1814,6 +1816,7 @@ class TextToLatentRFDiT(nn.Module):
 
         ``caption_state_override`` must be the normalized state returned by
         :meth:`encode_caption_condition`; this path does not apply ``caption_norm`` again.
+        ``text_state_override`` must likewise be normalized with ``text_norm`` before passing in.
 
         Args:
             text_input_ids: Text token IDs.
@@ -1826,6 +1829,8 @@ class TextToLatentRFDiT(nn.Module):
             speaker_mask_override: Boolean mask for the speaker override.
             caption_state_override: Normalized caption condition state.
             caption_mask_override: Boolean mask for the caption override.
+            text_state_override: Normalized text condition state.
+            text_mask_override: Boolean mask for the text override.
             speaker_uncond_mode: Speaker unconditional-conditioning mode.
             text_condition_dropout: Batch entries whose text condition is masked.
             speaker_condition_dropout: Batch entries whose speaker condition is masked.
@@ -1835,7 +1840,12 @@ class TextToLatentRFDiT(nn.Module):
             EncodedConditions: Encoded model conditions.
         """
 
+        if text_state_override is not None and text_mask_override is None:
+            raise ValueError("text_mask_override is required when text_state_override is provided.")
         text_encoder_mask = text_mask
+        if text_state_override is not None:
+            assert text_mask_override is not None
+            text_mask = text_mask_override.to(device=text_input_ids.device, dtype=torch.bool)
         if text_condition_dropout is not None:
             text_mask = text_mask.clone()
             text_mask[text_condition_dropout] = False
@@ -1893,8 +1903,23 @@ class TextToLatentRFDiT(nn.Module):
                 "caption_state_override was provided but caption conditioning is disabled."
             )
 
-        if self.pretrained_text_backbone is None:
+        if text_state_override is not None:
+            text_state, text_mask = self._expand_condition_batch(
+                text_state_override,
+                text_mask,
+                batch_size=text_input_ids.shape[0],
+                condition_dim=self.cfg.text_dim,
+                state_name="text_state",
+                mask_name="text_mask",
+            )
+            text_state = text_state.to(device=text_input_ids.device)
+            text_mask = text_mask.to(device=text_input_ids.device, dtype=torch.bool)
+            if text_condition_dropout is not None:
+                text_state = text_state.clone()
+                text_state[text_condition_dropout] = 0
+        elif self.pretrained_text_backbone is None:
             text_state = self.text_encoder(text_input_ids, text_mask)
+            text_state = self.text_norm(text_state)
         else:
             # dropout 対象行も backbone 実行中は元の有効マスクを保ち、全マスク行を渡さない
             ## 下流の条件からは、エンコード後に状態とマスクをまとめて除外する
@@ -1906,7 +1931,7 @@ class TextToLatentRFDiT(nn.Module):
             if text_condition_dropout is not None:
                 text_state = text_state.clone()
                 text_state[text_condition_dropout] = 0
-        text_state = self.text_norm(text_state)
+            text_state = self.text_norm(text_state)
         ref_state = None
         if self.cfg.use_speaker_condition_resolved:
             ref_state, ref_mask = self.encode_speaker_condition(

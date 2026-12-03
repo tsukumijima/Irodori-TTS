@@ -1117,7 +1117,9 @@ def initialize_caption_embedding_from_pretrained(
 
 def _load_model_state_from_checkpoint(
     path: Path,
-) -> tuple[dict[str, torch.Tensor], dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+) -> tuple[
+    dict[str, torch.Tensor], dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None
+]:
     if path.suffix.lower() == ".safetensors":
         from safetensors import safe_open
         from safetensors.torch import load_file as load_safetensors_file
