@@ -515,3 +515,121 @@ def test_adjacent_token_spans_with_gap_or_mixed_level_stay_separate(tmp_path: Pa
     # 先頭2モーラがともに Low の複数句連結を単一平板句と誤認しないこと
     multi_hl = (False, False, False, True, True)
     assert format_accent_moras(("キョ", "ウ", "モ", "イ", "チ"), multi_hl) == "キョウモ[イチ"
+
+
+def test_byte_fallback_spans_substitute_pass1_to_katakana(tmp_path: Path) -> None:
+    """UTF-8 バイトフォールバックを含むスパンがパス1で読みカナへ置換され、非バイトスパンと共存すること。"""
+
+    vocab: list[tuple[str, float]] = [
+        ("<pad>", 0.0),
+        ("<s>", 0.0),
+        ("<unk>", 0.0),
+        (TAG_PREFIX, -1.0),
+        (TAG_MIDDLE, -1.0),
+        (TAG_SUFFIX, -1.0),
+        ("[", -2.0),
+        ("]", -2.0),
+        ("ホ", -5.0),
+        ("ッ", -5.0),
+        ("ケ", -5.0),
+        ("ホッ", -4.5),
+        ("ミ", -5.0),
+        ("ョ", -5.0),
+        ("ー", -5.0),
+        ("ガ", -5.0),
+        ("荷", -6.0),
+        ("って", -4.0),
+        ("と", -4.0),
+        ("花", -5.0),
+        ("ハ", -5.0),
+        ("ナ", -5.0),
+        ("が", -4.0),
+        ("好き", -5.0),
+    ]
+    # ByteFallback トークナイザ互換の <0x00>..<0xFF> を語彙へ追加する
+    for byte_value in range(256):
+        vocab.append((f"<0x{byte_value:02X}>", -15.0))
+    backend = Tokenizer(models.Unigram(vocab, unk_id=2, byte_fallback=True))
+    hf_tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        pad_token="<pad>",
+        bos_token="<s>",
+        unk_token="<unk>",
+    )
+    tokenizer = PretrainedTextTokenizer(hf_tok, add_bos=True)
+    _, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+
+    captured_base_tokens: list[list[str]] = []
+    captured_lora_tokens: list[list[str]] = []
+
+    def capture_base(input_ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        captured_base_tokens.append(list(hf_tok.convert_ids_to_tokens(input_ids[0].tolist())))
+        return adapter._encode_eager(input_ids, mask, enable_lora=False)
+
+    def capture_lora(input_ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        for row_idx in range(int(input_ids.shape[0])):
+            valid_len = int(mask[row_idx].sum().item())
+            captured_lora_tokens.append(
+                list(hf_tok.convert_ids_to_tokens(input_ids[row_idx, :valid_len].tolist()))
+            )
+        return adapter._encode_eager(input_ids, mask, enable_lora=True)
+
+    # 1. 4バイト文字 (𩸽) の L2 と通常漢字 (花) の L1 が同居する文
+    text = "𩸽って花が好き"
+    result = adapter.encode_two_pass_spliced(
+        text,
+        [
+            ReadingSpan(
+                char_start=0,
+                char_end=1,
+                reading_moras=("ホ", "ッ", "ケ"),
+                hl=(False, True, True),
+            ),
+            ReadingSpan(
+                char_start=3,
+                char_end=4,
+                reading_moras=("ハ", "ナ"),
+                hl=None,
+            ),
+        ],
+        max_length=64,
+        pad_to_length=64,
+        encode_base_fn=capture_base,
+        encode_lora_fn=capture_lora,
+        device="cpu",
+    )
+    assert len(result.applied_spans) == 2
+    assert len(captured_base_tokens) == 1
+    # パス1にバイトトークンが残らず、読みカナ「ホッケ」へ置換されていること
+    assert not any(tok.startswith("<0x") for tok in captured_base_tokens[0])
+    assert "ホッ" in captured_base_tokens[0] and "ケ" in captured_base_tokens[0]
+    assert "花" in captured_base_tokens[0]
+    # パス2のいずれの行にもバイトトークンが混入しないこと
+    assert len(captured_lora_tokens) == 2
+    assert all(not any(tok.startswith("<0x") for tok in row) for row in captured_lora_tokens)
+
+    # 2. 3バイト文字 (茗) を含む L1 + 語末同音「が」の自動スナップが二重取り込みしないこと
+    captured_base_tokens.clear()
+    captured_lora_tokens.clear()
+    text_myoga = "茗荷が好き"
+    result_myoga = adapter.encode_two_pass_spliced(
+        text_myoga,
+        [
+            ReadingSpan(
+                char_start=0,
+                char_end=2,
+                reading_moras=("ミョ", "ー", "ガ"),
+                hl=None,
+            ),
+        ],
+        max_length=64,
+        pad_to_length=64,
+        encode_base_fn=capture_base,
+        encode_lora_fn=capture_lora,
+        device="cpu",
+    )
+    assert len(result_myoga.applied_spans) == 1
+    assert result_myoga.applied_spans[0].reading_moras == ("ミョ", "ー", "ガ", "ガ")
+    assert not any(tok.startswith("<0x") for tok in captured_base_tokens[0])
+    assert "好き" in captured_base_tokens[0]
+    assert all(not any(tok.startswith("<0x") for tok in row) for row in captured_lora_tokens)

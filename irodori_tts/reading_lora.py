@@ -33,6 +33,7 @@ DEFAULT_READING_LORA_ALPHA = 32.0
 
 _SMALL_KANA = frozenset("ァィゥェォャュョヮヵヶ")
 _KANA_ONLY_RE = re.compile(r"^[ぁ-んァ-ヶー]+$")
+_BYTE_FALLBACK_TOKEN_RE = re.compile(r"^<0x[0-9A-Fa-f]{2}>$")
 _TAG_ESCAPE_RE = re.compile(
     "|".join(re.escape(token) for token in (TAG_PREFIX, TAG_MIDDLE, TAG_SUFFIX))
 )
@@ -1036,6 +1037,92 @@ class ReadingAccentLoRAAdapter:
             state = self.model.text_encoder(self.model.pretrained_text_backbone, input_ids, mask)
             return self.model.text_norm(state)
 
+    def _contains_byte_fallback_tokens(self, token_ids: Sequence[int]) -> bool:
+        """
+        トークン ID 列に UTF-8 バイトフォールバック (`<0x..>`) が含まれるかを判定する。
+
+        Args:
+            token_ids (Sequence[int]): 検査対象のトークン ID 列
+
+        Returns:
+            bool: バイトフォールバックトークンを 1 つ以上含む場合は True
+        """
+
+        if len(token_ids) == 0:
+            return False
+        raw_tokens = self.tokenizer.tokenizer.convert_ids_to_tokens(list(token_ids))
+        tokens = [raw_tokens] if isinstance(raw_tokens, str) else list(raw_tokens)
+        return any(
+            isinstance(token, str) and _BYTE_FALLBACK_TOKEN_RE.fullmatch(token) is not None
+            for token in tokens
+        )
+
+    def _substitute_byte_fallback_spans_for_pass1(
+        self,
+        plain_text: str,
+        plain_ids: Sequence[int],
+        snapped: Sequence[SnappedReadingSpan],
+    ) -> tuple[str, list[ReadingSpan]] | None:
+        """
+        バイトフォールバックを含むスパンだけパス 1 原文側を読みカナへ置換した本文と座標を返す。
+
+        UTF-8 バイト列 (`<0xE8>` や絵文字帯と重なる `<0xF0>` 等) がパス 1 に残ると、
+        LoRA OFF の Duration Predictor が発話長を過小予測したり、直後トークンの文脈表現が
+        乱れてスパン飛びやアクセント崩れが起きるため、該当スパンのみカナ表記へ差し替える。
+
+        Args:
+            plain_text (str): 元の原文
+            plain_ids (Sequence[int]): 元の原文トークン ID 列
+            snapped (Sequence[SnappedReadingSpan]): 元の境界スナップ済みスパン一覧
+
+        Returns:
+            tuple[str, list[ReadingSpan]] | None: 置換が発生した場合は `(pass1_text, shifted_spans)`、
+                バイトフォールバックを含むスパンが無い場合は `None`
+        """
+
+        byte_span_indices = {
+            idx
+            for idx, span in enumerate(snapped)
+            if self._contains_byte_fallback_tokens(plain_ids[span.tok_start : span.tok_end]) is True
+        }
+        if len(byte_span_indices) == 0:
+            return None
+
+        pieces: list[str] = []
+        shifted_spans: list[ReadingSpan] = []
+        cursor = 0
+        delta = 0
+        for idx, span in enumerate(snapped):
+            if idx in byte_span_indices:
+                pieces.append(plain_text[cursor : span.char_start])
+                replacement = "".join(span.reading_moras)
+                new_start = span.char_start + delta
+                new_end = new_start + len(replacement)
+                pieces.append(replacement)
+                cursor = span.char_end
+                delta += len(replacement) - (span.char_end - span.char_start)
+                shifted_spans.append(
+                    ReadingSpan(
+                        char_start=new_start,
+                        char_end=new_end,
+                        reading_moras=span.reading_moras,
+                        hl=span.hl,
+                        has_final_drop=span.has_final_drop,
+                    )
+                )
+            else:
+                shifted_spans.append(
+                    ReadingSpan(
+                        char_start=span.char_start + delta,
+                        char_end=span.char_end + delta,
+                        reading_moras=span.reading_moras,
+                        hl=span.hl,
+                        has_final_drop=span.has_final_drop,
+                    )
+                )
+        pieces.append(plain_text[cursor:])
+        return "".join(pieces), shifted_spans
+
     def encode_two_pass_spliced(
         self,
         plain_text: str,
@@ -1056,6 +1143,8 @@ class ReadingAccentLoRAAdapter:
 
         各スパンは独立した単一スパン系列として1回のバッチフォワードで符号化するため、
         複数スパンが並んでも RoPE の累積ずれが起きず、スパン外トークンは原文と完全一致する。
+        UTF-8 バイトフォールバックを含むスパンだけはパス1原文側の該当箇所を読みカナへ置換し、
+        Duration Predictor の尺崩れと直後文脈の劣化を防ぐ。
         `encode_base_fn` / `encode_lora_fn` へ CUDA Graph 再生関数を渡すことで、
         モデル本体と同じ出力を保ったまま固定長バケット上で高速に実行できる。
 
@@ -1089,6 +1178,40 @@ class ReadingAccentLoRAAdapter:
             plain_ids = plain_ids[:max_length]
             char_offsets = char_offsets[:max_length]
 
+        snapped = self.snap_spans_to_plain_tokens(
+            plain_text,
+            spans,
+            char_offsets,
+            extra_text_to_moras=extra_text_to_moras,
+            extra_text_hl=extra_text_hl,
+            snap_same_mora_boundary=snap_same_mora_boundary,
+        )
+
+        # バイトフォールバックを含むスパンがあれば、パス1を符号化する前に該当スパンだけ読みカナへ差し替える
+        substituted = self._substitute_byte_fallback_spans_for_pass1(
+            plain_text,
+            plain_ids,
+            snapped,
+        )
+        if substituted is not None:
+            pass1_text, shifted_spans = substituted
+            plain_ids, char_offsets = self.tokenizer.encode_with_offsets(
+                pass1_text,
+                use_rare_token_split=use_rare_token_split,
+            )
+            if len(plain_ids) > max_length:
+                plain_ids = plain_ids[:max_length]
+                char_offsets = char_offsets[:max_length]
+            # 語末同音・尾高の境界延長は初回スナップで適用済みのため、再整列では二重取り込みを防ぐ
+            snapped = self.snap_spans_to_plain_tokens(
+                pass1_text,
+                shifted_spans,
+                char_offsets,
+                extra_text_to_moras=extra_text_to_moras,
+                extra_text_hl=extra_text_hl,
+                snap_same_mora_boundary=False,
+            )
+
         plain_len = len(plain_ids)
         plain_input_ids = torch.tensor([plain_ids], dtype=torch.long, device=target_device)
         plain_input_mask = torch.ones((1, plain_len), dtype=torch.bool, device=target_device)
@@ -1102,15 +1225,6 @@ class ReadingAccentLoRAAdapter:
                 plain_input_mask,
                 enable_lora=False,
             )
-
-        snapped = self.snap_spans_to_plain_tokens(
-            plain_text,
-            spans,
-            char_offsets,
-            extra_text_to_moras=extra_text_to_moras,
-            extra_text_hl=extra_text_hl,
-            snap_same_mora_boundary=snap_same_mora_boundary,
-        )
 
         # 各スパンのパス2入力を組み立て、max_length に収まるスパンだけを採用する
         single_sequences: list[tuple[SnappedReadingSpan, list[int], list[bool]]] = []
