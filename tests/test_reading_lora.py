@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -633,3 +634,351 @@ def test_byte_fallback_spans_substitute_pass1_to_katakana(tmp_path: Path) -> Non
     assert not any(tok.startswith("<0x") for tok in captured_base_tokens[0])
     assert "好き" in captured_base_tokens[0]
     assert all(not any(tok.startswith("<0x") for tok in row) for row in captured_lora_tokens)
+
+
+def test_metadata_defaults_and_l2_case_particle_snap(tmp_path: Path) -> None:
+    """メタデータ未記載時は後方互換の既定値となり、snap_l2_case_particle=True で全アクセント型の直後格助詞を取り込むこと。"""
+
+    vocab = [
+        ("<pad>", 0.0),
+        ("<s>", 0.0),
+        ("<unk>", 0.0),
+        (TAG_PREFIX, -1.0),
+        (TAG_MIDDLE, -1.0),
+        (TAG_SUFFIX, -1.0),
+        ("[", -2.0),
+        ("]", -2.0),
+        ("みずうみ", -6.0),
+        ("を", -4.0),
+        ("見る", -5.0),
+        ("ミ", -5.0),
+        ("ズ", -5.0),
+        ("ウ", -5.0),
+        ("オ", -5.0),
+        ("が", -4.0),
+        ("ガ", -5.0),
+        ("雨", -6.0),
+        ("ア", -5.0),
+        ("メ", -5.0),
+    ]
+    backend = Tokenizer(models.Unigram(vocab, unk_id=2))
+    hf_tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        pad_token="<pad>",
+        bos_token="<s>",
+        unk_token="<unk>",
+    )
+    tokenizer = PretrainedTextTokenizer(hf_tok, add_bos=True)
+
+    # 1. メタデータなし (既存アダプタ互換) は両フラグ False でロードされる
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    _, legacy_adapter = _build_dummy_model_and_adapter(legacy_dir, tokenizer)
+    assert legacy_adapter.schema_version is None
+    assert legacy_adapter.coencode_contiguous_spans is False
+    assert legacy_adapter.snap_l2_case_particle is False
+
+    text = "みずうみを見る"
+    _, offsets = tokenizer.encode_with_offsets(text)
+    span_nakadaka = ReadingSpan(
+        char_start=0,
+        char_end=4,
+        reading_moras=("ミ", "ズ", "ウ", "ミ"),
+        hl=(False, True, True, False),
+        has_final_drop=False,
+    )
+    span_heiban = ReadingSpan(
+        char_start=0,
+        char_end=4,
+        reading_moras=("ミ", "ズ", "ウ", "ミ"),
+        hl=(False, True, True, True),
+        has_final_drop=False,
+    )
+    span_odaka = ReadingSpan(
+        char_start=0,
+        char_end=4,
+        reading_moras=("ミ", "ズ", "ウ", "ミ"),
+        hl=(False, True, True, True),
+        has_final_drop=True,
+    )
+
+    # 後方互換モードでは平板・中高は直後格助詞「を」を取り込まない
+    legacy_heiban = legacy_adapter.snap_spans_to_plain_tokens(text, [span_heiban], offsets)
+    assert len(legacy_heiban) == 1
+    assert text[legacy_heiban[0].char_start : legacy_heiban[0].char_end] == "みずうみ"
+
+    # 2. メタデータ付きアダプタは schema_version / alpha / 両フラグを自動で有効化する
+    meta_dir = tmp_path / "meta_v4"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(7)
+    hidden = 8
+    out_dim = 6
+    rank = 2
+    backbone = _DummyTextBackbone(tokenizer.vocab_size, hidden=hidden)
+    text_encoder = _DummyTextEncoder(hidden=hidden, out_dim=out_dim)
+    model = SimpleNamespace(
+        pretrained_text_backbone=backbone,
+        text_encoder=text_encoder,
+        text_norm=nn.Identity(),
+    )
+    tensors: dict[str, torch.Tensor] = {}
+    for index in range(4):
+        tensors[f"backbone.{index}.lora_a"] = torch.randn(rank, hidden) * 0.2
+        tensors[f"backbone.{index}.lora_b"] = torch.randn(hidden, rank) * 0.2
+    for index, out_f in ((0, out_dim), (1, hidden), (2, out_dim)):
+        tensors[f"projector.{index}.lora_a"] = torch.randn(rank, hidden) * 0.2
+        tensors[f"projector.{index}.lora_b"] = torch.randn(out_f, rank) * 0.2
+    meta_path = meta_dir / "adapter.safetensors"
+    save_file(
+        tensors,
+        str(meta_path),
+        metadata={
+            "schema_version": "4",
+            "alpha": "16.0",
+            "coencode_contiguous_spans": "true",
+            "snap_l2_case_particle": "true",
+        },
+    )
+    v4_adapter = ReadingAccentLoRAAdapter(model, tokenizer, adapter_path=meta_path)  # type: ignore[arg-type]
+    assert v4_adapter.schema_version == "4"
+    assert v4_adapter.alpha == 16.0
+    assert v4_adapter.coencode_contiguous_spans is True
+    assert v4_adapter.snap_l2_case_particle is True
+
+    # 中高 (語末 Low) -> 助詞「を」は Low
+    snapped_naka = v4_adapter.snap_spans_to_plain_tokens(text, [span_nakadaka], offsets)
+    assert snapped_naka[0].reading_moras == ("ミ", "ズ", "ウ", "ミ", "オ")
+    assert snapped_naka[0].hl == (False, True, True, False, False)
+
+    # 平板 (語末 High, has_final_drop=False) -> 助詞「を」は High
+    snapped_heib = v4_adapter.snap_spans_to_plain_tokens(text, [span_heiban], offsets)
+    assert snapped_heib[0].reading_moras == ("ミ", "ズ", "ウ", "ミ", "オ")
+    assert snapped_heib[0].hl == (False, True, True, True, True)
+
+    # 尾高 (語末 High, has_final_drop=True) -> 助詞「を」は Low
+    snapped_odaka = v4_adapter.snap_spans_to_plain_tokens(text, [span_odaka], offsets)
+    assert snapped_odaka[0].reading_moras == ("ミ", "ズ", "ウ", "ミ", "オ")
+    assert snapped_odaka[0].hl == (False, True, True, True, False)
+
+    # 頭高 (ア]メ) + が -> 助詞「が」は Low
+    text_ame = "雨が"
+    _, offsets_ame = tokenizer.encode_with_offsets(text_ame)
+    snapped_atama = v4_adapter.snap_spans_to_plain_tokens(
+        text_ame,
+        [ReadingSpan(char_start=0, char_end=1, reading_moras=("ア", "メ"), hl=(True, False))],
+        offsets_ame,
+    )
+    assert snapped_atama[0].reading_moras == ("ア", "メ", "ガ")
+    assert snapped_atama[0].hl == (True, False, False)
+
+
+def test_coencode_contiguous_spans_and_max_length_split_guard(tmp_path: Path) -> None:
+    """隙間ゼロ隣接スパン組のみ同一パス2行へ共符号化され、離れたスパン独立・外側完全一致・長さ分割ガードが機能すること。"""
+
+    vocab = [
+        ("<pad>", 0.0),
+        ("<s>", 0.0),
+        ("<unk>", 0.0),
+        (TAG_PREFIX, -1.0),
+        (TAG_MIDDLE, -1.0),
+        (TAG_SUFFIX, -1.0),
+        ("[", -2.0),
+        ("]", -2.0),
+        ("総武", -6.0),
+        ("快速", -6.0),
+        ("線", -5.0),
+        ("の", -4.0),
+        ("東京", -6.0),
+        ("駅", -5.0),
+        ("ソ", -5.0),
+        ("ウ", -5.0),
+        ("ブ", -5.0),
+        ("カ", -5.0),
+        ("イ", -5.0),
+        ("ク", -5.0),
+        ("ト", -5.0),
+        ("キョ", -5.0),
+    ]
+    backend = Tokenizer(models.Unigram(vocab, unk_id=2))
+    hf_tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        pad_token="<pad>",
+        bos_token="<s>",
+        unk_token="<unk>",
+    )
+    tokenizer = PretrainedTextTokenizer(hf_tok, add_bos=True)
+    _, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+
+    text = "総武快速線の東京駅"
+    spans = [
+        ReadingSpan(
+            char_start=0, char_end=2, reading_moras=("ソ", "ウ", "ブ"), hl=(True, False, False)
+        ),
+        ReadingSpan(char_start=2, char_end=4, reading_moras=("カ", "イ", "ソ", "ク"), hl=None),
+        ReadingSpan(char_start=6, char_end=8, reading_moras=("ト", "ウ", "キョ", "ウ"), hl=None),
+    ]
+
+    captured_off: list[list[str]] = []
+    captured_on: list[list[str]] = []
+
+    def capture_lora(target: list[list[str]]) -> Any:
+        def _fn(input_ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            for row_idx in range(int(input_ids.shape[0])):
+                valid_len = int(mask[row_idx].sum().item())
+                target.append(
+                    list(hf_tok.convert_ids_to_tokens(input_ids[row_idx, :valid_len].tolist()))
+                )
+            return adapter._encode_eager(input_ids, mask, enable_lora=True)
+
+        return _fn
+
+    # 1. 共符号化 OFF (後方互換): 3スパンすべて独立してパス2は 3 行
+    res_off = adapter.encode_two_pass_spliced(
+        text,
+        spans,
+        max_length=64,
+        coencode_contiguous_spans=False,
+        encode_lora_fn=capture_lora(captured_off),
+        device="cpu",
+    )
+    assert len(captured_off) == 3
+    assert len(res_off.applied_spans) == 3
+
+    # 2. 共符号化 ON: 隙間ゼロ隣接 (総武 L2 + 快速 L1) が 1 行へ統合され、離れた (東京 L1) は独立行で計 2 行
+    res_on = adapter.encode_two_pass_spliced(
+        text,
+        spans,
+        max_length=64,
+        coencode_contiguous_spans=True,
+        encode_lora_fn=capture_lora(captured_on),
+        device="cpu",
+    )
+    assert len(captured_on) == 2
+    assert len(res_on.applied_spans) == 3
+    # 1行目に L2 タグと L1 タグ (元漢字「快速」併記) が直列配置されていること
+    assert captured_on[0] == [
+        "<s>",
+        TAG_PREFIX,
+        "ソ",
+        "]",
+        "ウ",
+        "ブ",
+        TAG_SUFFIX,
+        TAG_PREFIX,
+        "快速",
+        TAG_MIDDLE,
+        "カ",
+        "イ",
+        "ソ",
+        "ク",
+        TAG_SUFFIX,
+        "線",
+        "の",
+        "東京",
+        "駅",
+    ]
+    # 2行目は離れたスパン「東京」だけが独立展開されていること
+    assert captured_on[1] == [
+        "<s>",
+        "総武",
+        "快速",
+        "線",
+        "の",
+        TAG_PREFIX,
+        "東京",
+        TAG_MIDDLE,
+        "ト",
+        "ウ",
+        "キョ",
+        "ウ",
+        TAG_SUFFIX,
+        "駅",
+    ]
+    # スパン外トークン (BOS / 線 / の / 駅) はパス1と完全ビット一致すること
+    no_span = adapter.encode_two_pass_spliced(text, [], max_length=64, device="cpu")
+    assert torch.equal(res_on.spliced_state[0, 0, :], no_span.plain_state[0, 0, :])
+    assert torch.equal(res_on.spliced_state[0, 8:10, :], no_span.plain_state[0, 3:5, :])
+    assert torch.equal(res_on.spliced_state[0, 14, :], no_span.plain_state[0, 6, :])
+
+    # 3. max_length 超過時はクラスタを自動分割して各スパンを落とさず処理できること
+    # 2スパン直列は 19 トークン、単一展開はそれぞれ 12 / 14 トークンなので max_length=16 で分割ガードが発動する
+    captured_split: list[list[str]] = []
+    res_split = adapter.encode_two_pass_spliced(
+        text,
+        spans[:2],
+        max_length=16,
+        coencode_contiguous_spans=True,
+        encode_lora_fn=capture_lora(captured_split),
+        device="cpu",
+    )
+    assert len(captured_split) == 2
+    assert len(res_split.applied_spans) == 2
+    assert len(res_split.skipped_spans) == 0
+
+    # 4. 助詞スナップ経由でトークン隣接した別文節 L1 同士は、共符号化 ON でも長い連鎖へ束ねず独立行を維持すること
+    vocab_l1 = [
+        ("<pad>", 0.0),
+        ("<s>", 0.0),
+        ("<unk>", 0.0),
+        (TAG_PREFIX, -1.0),
+        (TAG_MIDDLE, -1.0),
+        (TAG_SUFFIX, -1.0),
+        ("東京の", -5.0),
+        ("新しい", -5.0),
+        ("図書館", -5.0),
+        ("ト", -4.0),
+        ("ウ", -4.0),
+        ("キョ", -4.0),
+        ("ノ", -4.0),
+        ("ア", -4.0),
+        ("タ", -4.0),
+        ("ラ", -4.0),
+        ("シ", -4.0),
+        ("イ", -4.0),
+        ("ショ", -4.0),
+        ("カ", -4.0),
+        ("ン", -4.0),
+    ]
+    backend_l1 = Tokenizer(models.Unigram(vocab_l1, unk_id=2))
+    hf_tok_l1 = PreTrainedTokenizerFast(
+        tokenizer_object=backend_l1,
+        pad_token="<pad>",
+        bos_token="<s>",
+        unk_token="<unk>",
+    )
+    tok_l1 = PretrainedTextTokenizer(hf_tok_l1, add_bos=True)
+    l1_sep_dir = tmp_path / "l1_sep"
+    l1_sep_dir.mkdir(parents=True, exist_ok=True)
+    _, adapter_l1 = _build_dummy_model_and_adapter(l1_sep_dir, tok_l1)
+
+    text_l1 = "東京の新しい図書館"
+    spans_l1 = [
+        ReadingSpan(char_start=0, char_end=2, reading_moras=("ト", "ウ", "キョ", "ウ"), hl=None),
+        ReadingSpan(
+            char_start=3, char_end=6, reading_moras=("ア", "タ", "ラ", "シ", "イ"), hl=None
+        ),
+        ReadingSpan(char_start=6, char_end=9, reading_moras=("ト", "ショ", "カ", "ン"), hl=None),
+    ]
+    captured_l1: list[list[str]] = []
+
+    def capture_l1(input_ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        for row_idx in range(int(input_ids.shape[0])):
+            valid_len = int(mask[row_idx].sum().item())
+            captured_l1.append(
+                list(hf_tok_l1.convert_ids_to_tokens(input_ids[row_idx, :valid_len].tolist()))
+            )
+        return adapter_l1._encode_eager(input_ids, mask, enable_lora=True)
+
+    res_l1 = adapter_l1.encode_two_pass_spliced(
+        text_l1,
+        spans_l1,
+        max_length=64,
+        coencode_contiguous_spans=True,
+        extra_text_to_moras=lambda piece, _plain, _pos: ["ノ"] if piece == "の" else [],
+        encode_lora_fn=capture_l1,
+        device="cpu",
+    )
+    # 「新しい」と「図書館」は元文字上で隙間ゼロ L1+L1 のためスナップ時に 1 スパンへ統合され、
+    # 「東京の」(助詞スナップ後) と「新しい図書館」は別文節 L1 同士のため 2 行へ独立分離されること
+    assert len(res_l1.applied_spans) == 2
+    assert len(captured_l1) == 2

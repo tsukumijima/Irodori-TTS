@@ -18,7 +18,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import load_file as load_safetensors_file
+from safetensors import safe_open
 
 from .model import TextToLatentRFDiT
 from .tokenizer import PretrainedTextTokenizer
@@ -32,6 +32,8 @@ DEFAULT_READING_LORA_RANK = 16
 DEFAULT_READING_LORA_ALPHA = 32.0
 
 _SMALL_KANA = frozenset("ァィゥェォャュョヮヵヶ")
+_L2_CASE_PARTICLES = frozenset("がをにへでとはも")
+_TRUE_METADATA_VALUES = frozenset({"1", "true", "yes", "on"})
 _KANA_ONLY_RE = re.compile(r"^[ぁ-んァ-ヶー]+$")
 _BYTE_FALLBACK_TOKEN_RE = re.compile(r"^<0x[0-9A-Fa-f]{2}>$")
 _TAG_ESCAPE_RE = re.compile(
@@ -388,6 +390,25 @@ class InferenceLoRALinear(nn.Module):
         return self.base.bias
 
 
+def _parse_metadata_bool(metadata: dict[str, str], key: str, default: bool = False) -> bool:
+    """
+    safetensors の文字列メタデータから真偽値フラグを解釈する。
+
+    Args:
+        metadata (dict[str, str]): safetensors ヘッダのメタデータ辞書
+        key (str): 参照するキー名
+        default (bool): キーが存在しない場合の既定値
+
+    Returns:
+        bool: 解釈した真偽値
+    """
+
+    raw_value = metadata.get(key)
+    if raw_value is None:
+        return default
+    return raw_value.strip().lower() in _TRUE_METADATA_VALUES
+
+
 class ReadingAccentLoRAAdapter:
     """
     ModernBERT テキストバックボーンとテキスト射影層へ読み・アクセント制御 LoRA を装着し、
@@ -400,7 +421,9 @@ class ReadingAccentLoRAAdapter:
         tokenizer: PretrainedTextTokenizer,
         *,
         adapter_path: str | Path,
-        alpha: float = DEFAULT_READING_LORA_ALPHA,
+        alpha: float | None = None,
+        coencode_contiguous_spans: bool | None = None,
+        snap_l2_case_particle: bool | None = None,
     ) -> None:
         """
         学習済み読み・アクセント制御 LoRA を読み込み、対象層へ装着する。
@@ -408,12 +431,17 @@ class ReadingAccentLoRAAdapter:
         既定状態は LoRA OFF (`enabled=False`) とし、パス2または明示的なスコープ内でのみ
         LoRA 差分を有効化する。キャプションエンコーダが同じバックボーンを共有していても、
         既定が OFF であるためキャプション表現へ影響しない。
+        `safetensors` ヘッダのメタデータ (`schema_version`, `alpha`,
+        `coencode_contiguous_spans`, `snap_l2_case_particle`) を読み込み、
+        メタデータ未記載の既存アダプタでは後方互換の既定値 (`False`) を維持する。
 
         Args:
             model (TextToLatentRFDiT): 事前学習済みテキストバックボーンを持つモデル
             tokenizer (PretrainedTextTokenizer): 本文用トークナイザ
             adapter_path (str | Path): `adapter.safetensors` のパス
-            alpha (float): 学習時の LoRA alpha 値
+            alpha (float | None): 学習時の LoRA alpha 値 (None ならメタデータまたは既定値を使用)
+            coencode_contiguous_spans (bool | None): 隙間ゼロ隣接スパンの共符号化を有効にするか (None ならメタデータに従う)
+            snap_l2_case_particle (bool | None): レベル2スパン直後の1文字格助詞取り込みを有効にするか (None ならメタデータに従う)
 
         Raises:
             FileNotFoundError: アダプタファイルが見つからない場合
@@ -441,17 +469,40 @@ class ReadingAccentLoRAAdapter:
                 f"({TAG_PREFIX}, {TAG_MIDDLE}, {TAG_SUFFIX})."
             )
 
+        with safe_open(str(resolved_path), framework="pt", device="cpu") as sf:
+            raw_metadata = dict(sf.metadata() or {})
+            state_dict = {key: sf.get_tensor(key) for key in sf.keys()}
+
+        if alpha is not None:
+            resolved_alpha = float(alpha)
+        elif "alpha" in raw_metadata:
+            resolved_alpha = float(raw_metadata["alpha"])
+        else:
+            resolved_alpha = DEFAULT_READING_LORA_ALPHA
+
         self.model = model
         self.tokenizer = tokenizer
         self.adapter_path = resolved_path
+        self.adapter_metadata: dict[str, str] = raw_metadata
+        self.schema_version: str | None = raw_metadata.get("schema_version")
+        self.alpha: float = resolved_alpha
+        self.coencode_contiguous_spans: bool = (
+            bool(coencode_contiguous_spans)
+            if coencode_contiguous_spans is not None
+            else _parse_metadata_bool(raw_metadata, "coencode_contiguous_spans", default=False)
+        )
+        self.snap_l2_case_particle: bool = (
+            bool(snap_l2_case_particle)
+            if snap_l2_case_particle is not None
+            else _parse_metadata_bool(raw_metadata, "snap_l2_case_particle", default=False)
+        )
         self.prefix_id = int(prefix_id)
         self.middle_id = int(middle_id)
         self.suffix_id = int(suffix_id)
         self._mora_token_cache: dict[str, tuple[int, ...]] = {}
         self._lora_modules: list[InferenceLoRALinear] = []
 
-        state_dict = load_safetensors_file(str(resolved_path), device="cpu")
-        self._install_adapter(state_dict, alpha=alpha)
+        self._install_adapter(state_dict, alpha=resolved_alpha)
 
     def _install_adapter(self, state_dict: dict[str, torch.Tensor], *, alpha: float) -> None:
         """
@@ -687,14 +738,16 @@ class ReadingAccentLoRAAdapter:
         extra_text_to_moras: ExtraTextToMorasFn = _default_extra_text_to_moras,
         extra_text_hl: ExtraTextHLFn = _default_extra_text_hl,
         snap_same_mora_boundary: bool = True,
+        snap_l2_case_particle: bool | None = None,
     ) -> list[SnappedReadingSpan]:
         """
         文字範囲で与えられたスパン群を、原文トークン境界へ整列し重複を解消する。
 
         原文の Unigram トークンを分断せずに差し替えられるよう、重なるトークン列全体へ
         左右の境界を拡張してはみ出した文字の読みを自動補完する。
-        さらに `snap_same_mora_boundary` が有効な場合は、語末と同音の直後仮名トークンも
-        取り込んで連続同音モーラの脱落を防ぐ。
+        さらに `snap_same_mora_boundary` が有効な場合は、語末と同音の直後仮名トークン・
+        尾高型の直後仮名トークンを取り込み、`snap_l2_case_particle` 有効時はレベル2スパン直後の
+        1文字格助詞も東京式接続規則で取り込む。
 
         Args:
             plain_text (str): タグを含まない原文
@@ -702,7 +755,8 @@ class ReadingAccentLoRAAdapter:
             char_offsets (Sequence[tuple[int, int]]): BOS 込みの原文トークン文字オフセット列
             extra_text_to_moras (ExtraTextToMorasFn): 境界はみ出し文字をモーラ列へ変換する関数
             extra_text_hl (ExtraTextHLFn): 右端はみ出し文字の High/Low を補完する関数
-            snap_same_mora_boundary (bool): 語末同音の直後仮名トークンを自動スナップするか
+            snap_same_mora_boundary (bool): 語末同音・尾高・格助詞の直後仮名トークンを自動スナップするか
+            snap_l2_case_particle (bool | None): レベル2スパン直後の1文字格助詞取り込みを行うか (None ならアダプタ設定に従う)
 
         Returns:
             list[SnappedReadingSpan]: トークン境界に整列した非重複スパン一覧
@@ -854,6 +908,7 @@ class ReadingAccentLoRAAdapter:
                 char_offsets,
                 extra_text_to_moras=extra_text_to_moras,
                 extra_text_hl=extra_text_hl,
+                snap_l2_case_particle=snap_l2_case_particle,
             )
         return snapped
 
@@ -865,12 +920,14 @@ class ReadingAccentLoRAAdapter:
         *,
         extra_text_to_moras: ExtraTextToMorasFn,
         extra_text_hl: ExtraTextHLFn,
+        snap_l2_case_particle: bool | None = None,
     ) -> list[SnappedReadingSpan]:
         """
-        語末同音の直後仮名トークン、および尾高型 (`has_final_drop=True`) の直後仮名トークンを取り込む。
+        語末同音の直後仮名トークン、尾高型 (`has_final_drop=True`) の直後仮名トークン、
+        および有効時はレベル2スパン直後の1文字格助詞トークンを取り込む。
 
-        同音境界では連続同音モーラの脱落を防ぎ、尾高型では学習時のアクセント句形式
-        (`ハ[ナ]ガ`・`ハ[ナ]デス`) に合わせて直後の仮名助詞・助動詞を Low で取り込む。
+        同音境界では連続同音モーラの脱落を防ぎ、尾高型および格助詞取り込みでは
+        文節単位のアクセント句形式に合わせて直後助詞の High/Low を東京式接続規則で補完する。
 
         Args:
             plain_text (str): 原文
@@ -878,6 +935,7 @@ class ReadingAccentLoRAAdapter:
             char_offsets (Sequence[tuple[int, int]]): 原文トークンの文字オフセット列
             extra_text_to_moras (ExtraTextToMorasFn): 仮名片のモーラ変換関数
             extra_text_hl (ExtraTextHLFn): 右端仮名片の High/Low 補完関数
+            snap_l2_case_particle (bool | None): レベル2スパン直後の1文字格助詞を取り込むか (None ならアダプタ設定に従う)
 
         Returns:
             list[SnappedReadingSpan]: 境界延長を適用したスパン一覧
@@ -885,6 +943,12 @@ class ReadingAccentLoRAAdapter:
 
         if len(snapped) == 0:
             return snapped
+
+        use_l2_case_particle = (
+            self.snap_l2_case_particle
+            if snap_l2_case_particle is None
+            else bool(snap_l2_case_particle)
+        )
 
         extended: list[SnappedReadingSpan] = []
         for idx, span in enumerate(snapped):
@@ -905,17 +969,24 @@ class ReadingAccentLoRAAdapter:
                         and len(next_moras) > 0
                         and len(next_moras) <= 4
                     )
-                    if same_mora_hit is True or final_drop_hit is True:
+                    case_particle_hit = (
+                        use_l2_case_particle is True
+                        and span.hl is not None
+                        and next_char_start == span.char_end
+                        and len(next_text) == 1
+                        and next_text in _L2_CASE_PARTICLES
+                        and len(next_moras) == 1
+                    )
+                    if same_mora_hit is True or final_drop_hit is True or case_particle_hit is True:
                         new_moras = (*span.reading_moras, *next_moras)
                         new_hl: tuple[bool, ...] | None = None
                         if span.hl is not None:
-                            if span.has_final_drop is True:
-                                # 尾高型の語末下降直後は必ず Low へ落とす
-                                prev_high = False
-                            elif len(span.hl) > 0:
-                                prev_high = bool(span.hl[-1])
-                            else:
-                                prev_high = False
+                            # 東京式接続規則に従い、語末下降がある場合は Low、それ以外は語末モーラの高さを引き継ぐ
+                            prev_high = (
+                                (span.has_final_drop is False)
+                                and (len(span.hl) > 0)
+                                and (bool(span.hl[-1]) is True)
+                            )
                             new_hl = (
                                 *span.hl,
                                 *extra_text_hl(next_text, next_moras, prev_high),
@@ -935,23 +1006,20 @@ class ReadingAccentLoRAAdapter:
             extended.append(span)
         return extended
 
-    def _build_single_span_sequence(
+    def _build_span_tokens(
         self,
         plain_ids: Sequence[int],
         span: SnappedReadingSpan,
-        *,
-        max_length: int,
-    ) -> tuple[list[int], list[bool]] | None:
+    ) -> tuple[list[int], list[bool]]:
         """
-        単一スパンだけを展開したパス2用トークン列と、スパン内可視カナ位置のマスクを構築する。
+        1スパン分のパス2タグ付きトークン ID 列と可視カナマスクを構築する。
 
         Args:
             plain_ids (Sequence[int]): BOS 込みの原文トークン ID 列
             span (SnappedReadingSpan): 展開対象の単一スパン
-            max_length (int): パス2の最大トークン長
 
         Returns:
-            tuple[list[int], list[bool]] | None: `(tagged_ids, visible_kana_mask)` (上限超過時は None)
+            tuple[list[int], list[bool]]: `(span_ids, span_visible_kana)`
         """
 
         is_level2 = span.hl is not None
@@ -997,22 +1065,118 @@ class ReadingAccentLoRAAdapter:
 
         span_ids.append(self.suffix_id)
         span_visible_kana.append(False)
+        return span_ids, span_visible_kana
 
-        total_length = span.tok_start + len(span_ids) + (len(plain_ids) - span.tok_end)
-        if total_length > max_length or any(span_visible_kana) is False:
+    def _build_single_span_sequence(
+        self,
+        plain_ids: Sequence[int],
+        span: SnappedReadingSpan,
+        *,
+        max_length: int,
+    ) -> tuple[list[int], list[bool]] | None:
+        """
+        単一スパンだけを展開したパス2用トークン列と、スパン内可視カナ位置のマスクを構築する。
+
+        Args:
+            plain_ids (Sequence[int]): BOS 込みの原文トークン ID 列
+            span (SnappedReadingSpan): 展開対象の単一スパン
+            max_length (int): パス2の最大トークン長
+
+        Returns:
+            tuple[list[int], list[bool]] | None: `(tagged_ids, visible_kana_mask)` (上限超過時は None)
+        """
+
+        built = self._build_cluster_sequence(plain_ids, [span], max_length=max_length)
+        if built is None:
+            return None
+        tagged_ids, visible_kana_mask, _ = built
+        return tagged_ids, visible_kana_mask
+
+    @staticmethod
+    def _group_contiguous_span_clusters(
+        snapped: Sequence[SnappedReadingSpan],
+    ) -> list[list[SnappedReadingSpan]]:
+        """
+        間に原文トークンを1つも挟まず、少なくとも一方がレベル2 (アクセント指定あり) である
+        隣接スパン組 (`prev.tok_end == curr.tok_start`) を同じクラスタへまとめる。
+
+        元文字上で隙間なく隣接するレベル1同士はスナップ段階で既に単一スパンへ統合済みであり、
+        ここで隣接するレベル1同士は助詞の巻き込み等で隣り合った別文節同士に当たるため、
+        長い連鎖による位置ずれを防ぐ目的で独立したパス2行へ分離したまま維持する。
+
+        Args:
+            snapped (Sequence[SnappedReadingSpan]): 原文トークン位置昇順のスパン列
+
+        Returns:
+            list[list[SnappedReadingSpan]]: 共符号化対象の隣接スパンごとにまとめたクラスタ列
+        """
+
+        clusters: list[list[SnappedReadingSpan]] = []
+        for span in snapped:
+            if (
+                len(clusters) > 0
+                and clusters[-1][-1].tok_end == span.tok_start
+                and (clusters[-1][-1].hl is not None or span.hl is not None)
+            ):
+                clusters[-1].append(span)
+            else:
+                clusters.append([span])
+        return clusters
+
+    def _build_cluster_sequence(
+        self,
+        plain_ids: Sequence[int],
+        cluster: Sequence[SnappedReadingSpan],
+        *,
+        max_length: int,
+    ) -> tuple[list[int], list[bool], list[tuple[SnappedReadingSpan, list[int]]]] | None:
+        """
+        隙間ゼロで連続するスパン群を1つのパス2系列へ直列展開し、各スパンの可視カナ位置を返す。
+
+        Args:
+            plain_ids (Sequence[int]): BOS 込みの原文トークン ID 列
+            cluster (Sequence[SnappedReadingSpan]): 連続するスパン列 (`len >= 1`)
+            max_length (int): パス2の最大トークン長
+
+        Returns:
+            tuple[list[int], list[bool], list[tuple[SnappedReadingSpan, list[int]]]] | None:
+                `(tagged_ids, visible_kana_mask, [(span, visible_indices), ...])` (上限超過時は None)
+        """
+
+        if len(cluster) == 0:
+            return None
+        first_start = cluster[0].tok_start
+        last_end = cluster[-1].tok_end
+
+        cluster_ids: list[int] = []
+        cluster_visible: list[bool] = []
+        per_span_visible: list[tuple[SnappedReadingSpan, list[int]]] = []
+
+        for span in cluster:
+            span_offset = first_start + len(cluster_ids)
+            span_ids, span_vis = self._build_span_tokens(plain_ids, span)
+            vis_indices = [span_offset + idx for idx, flag in enumerate(span_vis) if flag is True]
+            if len(vis_indices) == 0:
+                return None
+            cluster_ids.extend(span_ids)
+            cluster_visible.extend(span_vis)
+            per_span_visible.append((span, vis_indices))
+
+        total_length = first_start + len(cluster_ids) + (len(plain_ids) - last_end)
+        if total_length > max_length:
             return None
 
         tagged_ids = [
-            *plain_ids[: span.tok_start],
-            *span_ids,
-            *plain_ids[span.tok_end :],
+            *plain_ids[:first_start],
+            *cluster_ids,
+            *plain_ids[last_end:],
         ]
         visible_kana_mask = [
-            *([False] * span.tok_start),
-            *span_visible_kana,
-            *([False] * (len(plain_ids) - span.tok_end)),
+            *([False] * first_start),
+            *cluster_visible,
+            *([False] * (len(plain_ids) - last_end)),
         ]
-        return tagged_ids, visible_kana_mask
+        return tagged_ids, visible_kana_mask, per_span_visible
 
     def _encode_eager(
         self,
@@ -1132,6 +1296,8 @@ class ReadingAccentLoRAAdapter:
         pad_to_length: int | None = None,
         use_rare_token_split: bool | None = None,
         snap_same_mora_boundary: bool = True,
+        snap_l2_case_particle: bool | None = None,
+        coencode_contiguous_spans: bool | None = None,
         extra_text_to_moras: ExtraTextToMorasFn = _default_extra_text_to_moras,
         extra_text_hl: ExtraTextHLFn = _default_extra_text_hl,
         encode_base_fn: TextEncodeCallback | None = None,
@@ -1141,8 +1307,10 @@ class ReadingAccentLoRAAdapter:
         """
         原文パス1 (LoRA OFF) とスパン別独立並列バッチパス2 (LoRA ON) を結合してテキスト状態を返す。
 
-        各スパンは独立した単一スパン系列として1回のバッチフォワードで符号化するため、
-        複数スパンが並んでも RoPE の累積ずれが起きず、スパン外トークンは原文と完全一致する。
+        離れたスパン同士は独立した単一スパン系列として並列符号化するため RoPE の累積ずれが起きず、
+        スパン外トークンは原文と完全一致する。`coencode_contiguous_spans` が有効な場合は、
+        間に原文トークンを1つも挟まない隣接スパン組 (`prev.tok_end == curr.tok_start`) だけを
+        同一パス2行へ直列配置して境界文脈を共有し、`max_length` 超過時のみクラスタを分割する。
         UTF-8 バイトフォールバックを含むスパンだけはパス1原文側の該当箇所を読みカナへ置換し、
         Duration Predictor の尺崩れと直後文脈の劣化を防ぐ。
         `encode_base_fn` / `encode_lora_fn` へ CUDA Graph 再生関数を渡すことで、
@@ -1154,7 +1322,9 @@ class ReadingAccentLoRAAdapter:
             max_length (int): 最大テキストトークン長
             pad_to_length (int | None): 返却テンソルを右ゼロパディングする固定長 (None なら実長)
             use_rare_token_split (bool | None): 低頻度長トークン分割の明示指定 (None ならトークナイザ設定に従う)
-            snap_same_mora_boundary (bool): 語末同音の直後仮名トークンを自動スナップするか
+            snap_same_mora_boundary (bool): 語末同音・尾高・格助詞の直後仮名トークンを自動スナップするか
+            snap_l2_case_particle (bool | None): レベル2スパン直後の1文字格助詞取り込みを行うか (None ならアダプタ設定に従う)
+            coencode_contiguous_spans (bool | None): 隙間ゼロ隣接スパンを同一パス2行へ共符号化するか (None ならアダプタ設定に従う)
             extra_text_to_moras (ExtraTextToMorasFn): 境界はみ出し文字をモーラ列へ変換する関数
             extra_text_hl (ExtraTextHLFn): 右端はみ出し文字の High/Low を補完する関数
             encode_base_fn (TextEncodeCallback | None): パス1 (LoRA OFF) のテキスト符号化コールバック (`text_norm` 適用済み状態を返す)
@@ -1169,6 +1339,11 @@ class ReadingAccentLoRAAdapter:
             torch.device(device)
             if device is not None
             else next(self.model.text_encoder.parameters()).device
+        )
+        use_coencode = (
+            self.coencode_contiguous_spans
+            if coencode_contiguous_spans is None
+            else bool(coencode_contiguous_spans)
         )
         plain_ids, char_offsets = self.tokenizer.encode_with_offsets(
             plain_text,
@@ -1185,6 +1360,7 @@ class ReadingAccentLoRAAdapter:
             extra_text_to_moras=extra_text_to_moras,
             extra_text_hl=extra_text_hl,
             snap_same_mora_boundary=snap_same_mora_boundary,
+            snap_l2_case_particle=snap_l2_case_particle,
         )
 
         # バイトフォールバックを含むスパンがあれば、パス1を符号化する前に該当スパンだけ読みカナへ差し替える
@@ -1202,7 +1378,7 @@ class ReadingAccentLoRAAdapter:
             if len(plain_ids) > max_length:
                 plain_ids = plain_ids[:max_length]
                 char_offsets = char_offsets[:max_length]
-            # 語末同音・尾高の境界延長は初回スナップで適用済みのため、再整列では二重取り込みを防ぐ
+            # 語末同音・尾高・格助詞の境界延長は初回スナップで適用済みのため、再整列では二重取り込みを防ぐ
             snapped = self.snap_spans_to_plain_tokens(
                 pass1_text,
                 shifted_spans,
@@ -1210,6 +1386,7 @@ class ReadingAccentLoRAAdapter:
                 extra_text_to_moras=extra_text_to_moras,
                 extra_text_hl=extra_text_hl,
                 snap_same_mora_boundary=False,
+                snap_l2_case_particle=False,
             )
 
         plain_len = len(plain_ids)
@@ -1226,18 +1403,48 @@ class ReadingAccentLoRAAdapter:
                 enable_lora=False,
             )
 
-        # 各スパンのパス2入力を組み立て、max_length に収まるスパンだけを採用する
-        single_sequences: list[tuple[SnappedReadingSpan, list[int], list[bool]]] = []
+        # 各クラスタ (共符号化 OFF 時は単一スパン) のパス2入力を組み立て、max_length に収まる範囲で採用する
+        raw_clusters = (
+            self._group_contiguous_span_clusters(snapped)
+            if use_coencode is True
+            else [[span] for span in snapped]
+        )
+        cluster_sequences: list[tuple[list[int], list[tuple[SnappedReadingSpan, list[int]]]]] = []
         skipped_spans: list[SnappedReadingSpan] = []
-        for span in snapped:
-            built = self._build_single_span_sequence(plain_ids, span, max_length=max_length)
-            if built is None:
-                skipped_spans.append(span)
-                continue
-            tagged_ids, visible_kana_mask = built
-            single_sequences.append((span, tagged_ids, visible_kana_mask))
 
-        if len(single_sequences) == 0:
+        for cluster in raw_clusters:
+            built = self._build_cluster_sequence(plain_ids, cluster, max_length=max_length)
+            if built is not None:
+                tagged_ids, _, per_span_visible = built
+                cluster_sequences.append((tagged_ids, per_span_visible))
+                continue
+            if len(cluster) == 1:
+                skipped_spans.append(cluster[0])
+                continue
+            # クラスタ全体が max_length を超える場合のみ、収まる極大連続部分クラスタへ分割してフォールバックする
+            cursor_idx = 0
+            while cursor_idx < len(cluster):
+                best_end = cursor_idx
+                best_built = None
+                for end_idx in range(cursor_idx + 1, len(cluster) + 1):
+                    candidate = self._build_cluster_sequence(
+                        plain_ids,
+                        cluster[cursor_idx:end_idx],
+                        max_length=max_length,
+                    )
+                    if candidate is None:
+                        break
+                    best_end = end_idx
+                    best_built = candidate
+                if best_built is not None:
+                    tagged_ids, _, per_span_visible = best_built
+                    cluster_sequences.append((tagged_ids, per_span_visible))
+                    cursor_idx = best_end
+                else:
+                    skipped_spans.append(cluster[cursor_idx])
+                    cursor_idx += 1
+
+        if len(cluster_sequences) == 0:
             padded_plain, padded_plain_mask = self._pad_state_and_mask(
                 plain_state_active,
                 plain_input_mask,
@@ -1252,9 +1459,9 @@ class ReadingAccentLoRAAdapter:
                 skipped_spans=tuple(skipped_spans),
             )
 
-        # 全スパンを右パディングで1バッチへまとめ、パス2 (LoRA ON) を一括実行する
-        batch_size = len(single_sequences)
-        batch_max_len = max(len(seq_ids) for _, seq_ids, _ in single_sequences)
+        # 全クラスタを右パディングで1バッチへまとめ、パス2 (LoRA ON) を一括実行する
+        batch_size = len(cluster_sequences)
+        batch_max_len = max(len(seq_ids) for seq_ids, _ in cluster_sequences)
         pad_id = self.tokenizer.pad_token_id
         batch_ids = torch.full(
             (batch_size, batch_max_len),
@@ -1265,7 +1472,7 @@ class ReadingAccentLoRAAdapter:
         batch_mask = torch.zeros(
             (batch_size, batch_max_len), dtype=torch.bool, device=target_device
         )
-        for row_index, (_, seq_ids, _) in enumerate(single_sequences):
+        for row_index, (seq_ids, _) in enumerate(cluster_sequences):
             seq_len = len(seq_ids)
             batch_ids[row_index, :seq_len] = torch.tensor(
                 seq_ids, dtype=torch.long, device=target_device
@@ -1279,13 +1486,13 @@ class ReadingAccentLoRAAdapter:
 
         # パス2から各スパンの可視カナ表現だけを取り出し、スプライス後の総長が上限に収まる範囲で差し込む
         span_inner_map: dict[int, tuple[SnappedReadingSpan, torch.Tensor]] = {}
-        for row_index, (span, _, visible_kana_mask) in enumerate(single_sequences):
-            visible_indices = [idx for idx, flag in enumerate(visible_kana_mask) if flag is True]
-            if len(visible_indices) == 0:
-                continue
-            index_tensor = torch.tensor(visible_indices, dtype=torch.long, device=target_device)
-            inner_state = batch_states[row_index].index_select(dim=0, index=index_tensor)
-            span_inner_map[span.tok_start] = (span, inner_state)
+        for row_index, (_, per_span_visible) in enumerate(cluster_sequences):
+            for span, visible_indices in per_span_visible:
+                if len(visible_indices) == 0:
+                    continue
+                index_tensor = torch.tensor(visible_indices, dtype=torch.long, device=target_device)
+                inner_state = batch_states[row_index].index_select(dim=0, index=index_tensor)
+                span_inner_map[span.tok_start] = (span, inner_state)
 
         chunks: list[torch.Tensor] = []
         applied_spans: list[SnappedReadingSpan] = []
