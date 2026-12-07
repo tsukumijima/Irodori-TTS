@@ -2412,16 +2412,11 @@ class InferenceRuntime:
                 actual=caption_max_len,
                 limit=self.default_caption_max_len,
             )
-        if req.use_rare_token_split is None:
-            token_counts = self.count_input_tokens(
-                raw_text, req.caption if has_caption_text else None
-            )
-        else:
-            token_counts = self.count_input_tokens(
-                raw_text,
-                req.caption if has_caption_text else None,
-                use_rare_token_split=req.use_rare_token_split,
-            )
+        token_counts = self.count_input_tokens(
+            raw_text,
+            req.caption if has_caption_text else None,
+            use_rare_token_split=req.use_rare_token_split,
+        )
         if token_counts.text_tokens > text_max_len:
             raise InputLimitExceededError(
                 name="text_tokens", actual=token_counts.text_tokens, limit=text_max_len
@@ -2537,22 +2532,17 @@ class InferenceRuntime:
             duration_text_mask_override: torch.Tensor | None = None
             if reading_spans and self.reading_lora is not None:
                 t0_reading = _measure_start(self.model_device)
-                encode_kwargs: dict[str, Any] = {
-                    "max_length": text_max_len,
-                    "pad_to_length": text_max_len,
-                    "use_rare_token_split": req.use_rare_token_split,
-                    "encode_base_fn": self._text_base_encoder_fn,
-                    "encode_lora_fn": self._text_lora_encoder_fn,
-                    "device": self.model_device,
-                }
-                if req.reading_extra_text_to_moras is not None:
-                    encode_kwargs["extra_text_to_moras"] = req.reading_extra_text_to_moras
-                if req.reading_extra_text_hl is not None:
-                    encode_kwargs["extra_text_hl"] = req.reading_extra_text_hl
                 two_pass = self.reading_lora.encode_two_pass_spliced(
                     normalized_text,
                     reading_spans,
-                    **encode_kwargs,
+                    max_length=text_max_len,
+                    pad_to_length=text_max_len,
+                    use_rare_token_split=req.use_rare_token_split,
+                    extra_text_to_moras=req.reading_extra_text_to_moras,
+                    extra_text_hl=req.reading_extra_text_hl,
+                    encode_base_fn=self._text_base_encoder_fn,
+                    encode_lora_fn=self._text_lora_encoder_fn,
+                    device=self.model_device,
                 )
                 spliced_state = two_pass.spliced_state.to(
                     device=self.model_device,

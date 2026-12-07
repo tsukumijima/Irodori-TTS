@@ -61,13 +61,27 @@ def strip_outer_brackets(text: str) -> str:
     return text
 
 
-def normalize_text(text: str, *, source_boundaries: list[int] | None = None) -> str:
+def normalize_text(text: str) -> str:
+    """
+    モデルに渡す本文を正規化する。
+
+    Args:
+        text (str): 正規化前の本文
+
+    Returns:
+        str: 正規化した本文
+    """
+
+    return _normalize_text(text, None)
+
+
+def _normalize_text(text: str, source_boundaries: list[int] | None) -> str:
     """
     モデルに渡す本文を正規化し、指定時は原文の各文字境界の移動先を記録する。
 
     Args:
         text (str): 正規化前の本文
-        source_boundaries (list[int] | None): 原文の先頭から末尾までの対応境界を書き込むリスト
+        source_boundaries (list[int] | None): 原文の先頭から末尾までの対応境界を書き込むリスト (記録しない場合は None)
 
     Returns:
         str: 正規化した本文
@@ -170,7 +184,7 @@ def normalize_text_with_char_spans(
             raise ValueError("Reading span is outside the original text.")
 
     source_boundaries: list[int] = []
-    untrimmed_text = normalize_text(text, source_boundaries=source_boundaries)
+    untrimmed_text = _normalize_text(text, source_boundaries)
     normalized_text = untrimmed_text.strip()
     left_trim = len(untrimmed_text) - len(untrimmed_text.lstrip())
 

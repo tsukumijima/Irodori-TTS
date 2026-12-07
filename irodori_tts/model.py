@@ -1805,12 +1805,12 @@ class TextToLatentRFDiT(nn.Module):
         speaker_mask_override: torch.Tensor | None = None,
         caption_state_override: torch.Tensor | None = None,
         caption_mask_override: torch.Tensor | None = None,
-        text_state_override: torch.Tensor | None = None,
-        text_mask_override: torch.Tensor | None = None,
         speaker_uncond_mode: str = "mask",
         text_condition_dropout: torch.Tensor | None = None,
         speaker_condition_dropout: torch.Tensor | None = None,
         caption_condition_dropout: torch.Tensor | None = None,
+        text_state_override: torch.Tensor | None = None,
+        text_mask_override: torch.Tensor | None = None,
     ) -> EncodedConditions:
         """Encode text and optional speaker or caption conditions.
 
@@ -1846,7 +1846,7 @@ class TextToLatentRFDiT(nn.Module):
         if text_state_override is not None:
             assert text_mask_override is not None
             text_mask = text_mask_override.to(device=text_input_ids.device, dtype=torch.bool)
-        if text_condition_dropout is not None:
+        if text_state_override is None and text_condition_dropout is not None:
             text_mask = text_mask.clone()
             text_mask[text_condition_dropout] = False
         if self.cfg.use_speaker_condition_resolved:
@@ -1917,6 +1917,8 @@ class TextToLatentRFDiT(nn.Module):
             if text_condition_dropout is not None:
                 text_state = text_state.clone()
                 text_state[text_condition_dropout] = 0
+                text_mask = text_mask.clone()
+                text_mask[text_condition_dropout] = False
         elif self.pretrained_text_backbone is None:
             text_state = self.text_encoder(text_input_ids, text_mask)
             text_state = self.text_norm(text_state)

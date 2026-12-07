@@ -186,28 +186,34 @@ These options are available through `irodori_tts.inference_runtime` (`RuntimeKey
 |-------|---------|-------|
 | `RuntimeKey.split_rare_tokens` | `True` | Encodes text with a tokenizer copy in which rare long tokens of `sbintuitions/modernbert-ja-310m` are disabled, so Unigram falls back to shorter, well-trained pieces. The input text is not rewritten. Models that use another tokenizer are not affected. |
 | `SamplingRequest.use_rare_token_split` | `None` | Per-request override of `split_rare_tokens`. `None` follows the runtime setting. |
-| `RuntimeKey.reading_lora_adapter` | `None` | Path to a reading/accent control LoRA `adapter.safetensors` for the text encoder. It is loaded only for checkpoints that use a pretrained text encoder, and the tokenizer must have the `<\|prefix\|>`, `<\|middle\|>`, and `<\|suffix\|>` special tokens. |
+| `RuntimeKey.reading_lora_adapter` | `None` | Path to a reading/accent control LoRA `adapter.safetensors` for the text encoder. It is loaded only for checkpoints with a compatible ModernBERT pretrained text backbone and `residual_mlp` text projector, and the tokenizer must have the `<\|prefix\|>`, `<\|middle\|>`, and `<\|suffix\|>` special tokens. |
 | `SamplingRequest.reading_spans` | `None` | Tuple of `ReadingSpan` (`char_start`, `char_end`, `reading_moras`, optional `hl`, `has_final_drop`) on the raw input text. Spans are moved to the normalized text with `normalize_text_with_char_spans()`, and spans whose characters are removed by normalization are dropped. A span without `hl` specifies the reading only, and a span with `hl` also specifies the High/Low pitch of each mora. |
 | `SamplingRequest.reading_extra_text_to_moras` / `reading_extra_text_hl` | `None` | Callbacks that supply readings and High/Low values for characters added to a span when it is snapped to token boundaries. The built-in kana fallback is used when omitted. |
 
 When `reading_spans` is set and a reading LoRA is loaded, the runtime encodes the text twice and
 splices the results (`ReadingAccentLoRAAdapter.encode_two_pass_spliced()`):
 
+- Each span is first widened to the plain tokens it overlaps, and the characters added by the
+  widening are read with `reading_extra_text_to_moras` / `reading_extra_text_hl`. Spans that share
+  a token are merged, and adjacent reading-only spans are merged while the result stays within
+  8 morae. A following kana token is absorbed when it starts with the last mora of the span, when
+  it follows a span with `has_final_drop`, or when it is a one-character case particle after a
+  span with `hl`.
 - Pass 1 encodes the plain text with the LoRA disabled. The duration predictor uses this
   representation, so the predicted duration and every token outside the spans match the
   request without reading spans.
-- Pass 2 encodes each span as an independent sequence with the LoRA enabled, and the span
+- Pass 2 encodes each span in its own row with the LoRA enabled, and the span
   representations replace the corresponding tokens of pass 1 for the DiT text condition.
 - Spans that contain UTF-8 byte-fallback tokens are replaced with their katakana reading in
   pass 1 as well, which keeps the duration and the following context stable.
-- Spans that would exceed the text length limit are skipped and reported in
-  `TwoPassEncodedText.skipped_spans`.
+- If a pass 2 row or the spliced sequence exceeds the text length limit, `InputLimitExceededError`
+  is raised before the text encoder runs.
 
-The adapter reads `schema_version`, `alpha`, `coencode_contiguous_spans`, and
-`snap_l2_case_particle` from the safetensors metadata. Missing boolean keys default to `False`.
-`coencode_contiguous_spans` encodes spans that touch without any plain token between them in the
-same pass 2 row, and `snap_l2_case_particle` attaches a following one-character case particle to a
-span that specifies the pitch.
+The adapter must contain `backbone.{i}.lora_a` / `lora_b` for `attn.Wqkv`, `attn.Wo`, `mlp.Wi`,
+and `mlp.Wo` of every text backbone layer, and `projector.{0,1,2}.lora_a` / `lora_b` for the
+`projector`, `residual_up`, and `residual_down` layers of the text encoder. Its safetensors
+metadata must record `alpha`. Adapters with missing `alpha` or mismatched weight keys or shapes
+are rejected.
 
 Related public helpers:
 
@@ -216,8 +222,8 @@ Related public helpers:
   to the normalized text. Use it to align training data that carries character spans with the
   text that the runtime actually encodes.
 - `PretrainedTextTokenizer.encode_with_offsets()` returns token IDs with character offsets
-  (`(-1, 0)` for BOS), and `enable_rare_token_split()` / `disable_rare_token_split()` switch the
-  rare token splitting of a tokenizer instance.
+  (`(-1, 0)` for BOS), and `enable_rare_token_split()` prepares rare token splitting for a
+  tokenizer instance and sets whether it is used by default.
 - `InferenceRuntime.set_text_condition_encoders()` registers accelerated pass 1 and pass 2 text
   encoders, and `InferenceRuntime.set_fixed_inference_modules()` registers modules whose weights
   are fixed by an external inference backend. A dynamic LoRA adapter that modifies those weights

@@ -48,13 +48,6 @@ class PretrainedTextTokenizer:
             self.rare_token_splitter = RareTokenSplitter(self.tokenizer.backend_tokenizer)
         self.use_rare_token_split_default = bool(default_enabled)
 
-    def disable_rare_token_split(self) -> None:
-        """
-        低頻度長トークン分割の既定動作を無効化する。
-        """
-
-        self.use_rare_token_split_default = False
-
     @classmethod
     def from_pretrained(
         cls,
@@ -95,22 +88,25 @@ class PretrainedTextTokenizer:
             raise RuntimeError("pad_token_id is unexpectedly None.")
         return int(pad_id)
 
-    def _should_use_rare_token_split(self, use_rare_token_split: bool | None) -> bool:
+    def _resolve_rare_token_splitter(
+        self, use_rare_token_split: bool | None
+    ) -> RareTokenSplitter | None:
         """
-        呼び出し時の指定とインスタンス設定から低頻度長トークン分割を使うか決める。
+        呼び出し時の指定とインスタンス設定から、符号化に使う低頻度長トークン分割器を返す。
 
         Args:
             use_rare_token_split (bool | None): 明示指定 (None の場合は `use_rare_token_split_default` に従う)
 
         Returns:
-            bool: `rare_token_splitter` を使って符号化する場合は True
+            RareTokenSplitter | None: 分割して符号化する場合は分割器、通常の符号化なら None
         """
 
-        if self.rare_token_splitter is None:
-            return False
-        if use_rare_token_split is None:
-            return self.use_rare_token_split_default
-        return bool(use_rare_token_split)
+        enabled = (
+            self.use_rare_token_split_default
+            if use_rare_token_split is None
+            else bool(use_rare_token_split)
+        )
+        return self.rare_token_splitter if enabled is True else None
 
     def encode(
         self,
@@ -119,9 +115,9 @@ class PretrainedTextTokenizer:
         *,
         use_rare_token_split: bool | None = None,
     ) -> torch.Tensor:
-        if self._should_use_rare_token_split(use_rare_token_split) is True:
-            assert self.rare_token_splitter is not None
-            token_ids = self.rare_token_splitter.encode(text)
+        splitter = self._resolve_rare_token_splitter(use_rare_token_split)
+        if splitter is not None:
+            token_ids = splitter.encode(text)
         else:
             token_ids = self.tokenizer.encode(text, add_special_tokens=False)
         use_bos = self.add_bos if add_bos is None else bool(add_bos)
@@ -151,9 +147,9 @@ class PretrainedTextTokenizer:
             tuple[list[int], list[tuple[int, int]]]: `(token_ids, char_offsets)` (BOS のオフセットは `(-1, 0)`)
         """
 
-        if self._should_use_rare_token_split(use_rare_token_split) is True:
-            assert self.rare_token_splitter is not None
-            raw_ids, raw_offsets = self.rare_token_splitter.encode_with_offsets(text)
+        splitter = self._resolve_rare_token_splitter(use_rare_token_split)
+        if splitter is not None:
+            raw_ids, raw_offsets = splitter.encode_with_offsets(text)
         else:
             encoded = self.tokenizer(
                 text,
@@ -181,13 +177,12 @@ class PretrainedTextTokenizer:
         texts = list(texts)
         if not texts:
             raise ValueError("texts must contain at least one item.")
-        use_splitter = self._should_use_rare_token_split(use_rare_token_split)
+        splitter = self._resolve_rare_token_splitter(use_rare_token_split)
         split_encoded_rows: list[list[int]] | None = None
         encoded_batch = None
         if max_length is None:
-            if use_splitter is True:
-                assert self.rare_token_splitter is not None
-                split_encoded_rows = [self.rare_token_splitter.encode(text) for text in texts]
+            if splitter is not None:
+                split_encoded_rows = [splitter.encode(text) for text in texts]
                 max_length = max(max(len(token_ids), 1) for token_ids in split_encoded_rows)
             else:
                 encoded_batch = self.tokenizer(
@@ -219,10 +214,9 @@ class PretrainedTextTokenizer:
         else:
             body_max_length = max_length
 
-        if use_splitter is True:
-            assert self.rare_token_splitter is not None
+        if splitter is not None:
             if split_encoded_rows is None:
-                split_encoded_rows = [self.rare_token_splitter.encode(text) for text in texts]
+                split_encoded_rows = [splitter.encode(text) for text in texts]
             body_ids = torch.full(
                 (len(texts), body_max_length),
                 fill_value=self.pad_token_id,

@@ -244,6 +244,28 @@ def test_encode_speaker_condition_uses_requested_peft_adapter_independent_of_ord
     torch.testing.assert_close(adapted_first.state, adapted_again.state, rtol=0, atol=0)
 
 
+def test_validate_lora_adapter_targets_rejects_descendant_of_fixed_module(tmp_path: Path) -> None:
+    """固定モジュールとして親を登録した場合、子孫層を対象とする LoRA も拒否する。"""
+
+    from safetensors.torch import save_file
+
+    from irodori_tts.lora import validate_lora_adapter_targets
+
+    adapter_dir = tmp_path / "child_adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+    save_file(
+        {"base_model.model.blocks.0.attention.wq.lora_A.weight": torch.zeros(2, 4)},
+        str(adapter_dir / "adapter_model.safetensors"),
+    )
+
+    fixed_block = nn.Module()
+    with pytest.raises(ValueError, match=r"blocks\.0\.attention\.wq"):
+        validate_lora_adapter_targets(adapter_dir, {"blocks.0": fixed_block})
+    # 似た接頭辞でも別のモジュール (blocks.1 / blocks.00) は許可する
+    validate_lora_adapter_targets(adapter_dir, {"blocks.1": fixed_block, "blocks.00": fixed_block})
+
+
 def test_multiple_reference_waveforms_trim_each_clip_to_remaining_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -321,7 +343,7 @@ def test_no_ref_request_uses_inherited_speaker_condition_for_cfg(
         use_caption_condition=False,
         use_speaker_condition_resolved=True,
     )
-    runtime.count_input_tokens = lambda _text, _caption=None: InputTokenCounts(
+    runtime.count_input_tokens = lambda _text, _caption=None, **_options: InputTokenCounts(
         text_tokens=1, caption_tokens=0
     )
     captured: dict[str, bool] = {}

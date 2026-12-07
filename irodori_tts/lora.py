@@ -339,7 +339,11 @@ def validate_lora_adapter_targets(
             module_name = module_name.removesuffix(".base_layer")
             module_name = module_name.removesuffix(".original_module")
             module_name = module_name.removesuffix(".modules_to_save")
-        if module_name in fixed_modules or module_name in fixed_parameters:
+        if (
+            module_name in fixed_modules
+            or module_name in fixed_parameters
+            or any(module_name.startswith(f"{fixed_name}.") for fixed_name in fixed_modules)
+        ):
             raise ValueError(f"Dynamic LoRA targets a fixed inference module: {module_name}.")
 
 
