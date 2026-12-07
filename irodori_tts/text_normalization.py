@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from bisect import bisect_left
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from itertools import accumulate
 
 
@@ -142,3 +142,41 @@ def normalize_text(text: str, *, source_boundaries: list[int] | None = None) -> 
         text = text.replace(period_sequence, "…")
 
     return text
+
+
+def normalize_text_with_char_spans(
+    text: str,
+    char_spans: Sequence[tuple[int, int]],
+) -> tuple[str, list[tuple[int, int] | None]]:
+    """
+    推論時と同じ正規化と前後の空白除去を本文へ適用し、原文上の文字範囲を正規化後の位置へ移す。
+
+    読み指定付きの学習データを推論時の入力と同じ文字列・文字範囲へそろえるために使う。
+    正規化で文字範囲の中身がすべて消えた場合は、その範囲に None を返す。
+
+    Args:
+        text (str): 正規化前の本文
+        char_spans (Sequence[tuple[int, int]]): 原文上の半開区間 `(start, end)` の列
+
+    Returns:
+        tuple[str, list[tuple[int, int] | None]]: 空白除去後の正規化本文と、各範囲の移動先 (消えた範囲は None)
+
+    Raises:
+        ValueError: 文字範囲が原文の外にある、または空の場合
+    """
+
+    for start, end in char_spans:
+        if not 0 <= start < end <= len(text):
+            raise ValueError("Reading span is outside the original text.")
+
+    source_boundaries: list[int] = []
+    untrimmed_text = normalize_text(text, source_boundaries=source_boundaries)
+    normalized_text = untrimmed_text.strip()
+    left_trim = len(untrimmed_text) - len(untrimmed_text.lstrip())
+
+    mapped_spans: list[tuple[int, int] | None] = []
+    for start, end in char_spans:
+        mapped_start = max(0, source_boundaries[start] - left_trim)
+        mapped_end = min(len(normalized_text), source_boundaries[end] - left_trim)
+        mapped_spans.append((mapped_start, mapped_end) if mapped_end > mapped_start else None)
+    return normalized_text, mapped_spans

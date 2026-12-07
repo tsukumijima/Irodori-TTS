@@ -53,7 +53,7 @@ from .speaker_inversion import (
     speaker_inversion_batch_tensors,
     speaker_token_limit,
 )
-from .text_normalization import normalize_text
+from .text_normalization import normalize_text, normalize_text_with_char_spans
 from .token_split import SPLIT_TOKENIZER_REPO
 from .tokenizer import PretrainedTextTokenizer
 from .watermark import SilentCipherWatermarker
@@ -2358,21 +2358,20 @@ class InferenceRuntime:
 
         raw_text = str(req.text)
         reading_spans: list[ReadingSpan] = []
-        source_boundaries: list[int] | None = [] if req.reading_spans else None
-        untrimmed_text = normalize_text(raw_text, source_boundaries=source_boundaries)
-        normalized_text = untrimmed_text.strip()
+        if req.reading_spans:
+            # 正規化と空白除去を適用した位置へ、原文上の読み指定を移す
+            normalized_text, mapped_spans = normalize_text_with_char_spans(
+                raw_text, [(span.char_start, span.char_end) for span in req.reading_spans]
+            )
+            for span, mapped_span in zip(req.reading_spans, mapped_spans, strict=True):
+                if mapped_span is not None:
+                    reading_spans.append(
+                        replace(span, char_start=mapped_span[0], char_end=mapped_span[1])
+                    )
+        else:
+            normalized_text = normalize_text(raw_text).strip()
         if normalized_text == "":
             raise ValueError("text became empty after normalization.")
-        if source_boundaries is not None:
-            # 正規化と空白除去を適用した位置へ、原文上の読み指定を移す
-            left_trim = len(untrimmed_text) - len(untrimmed_text.lstrip())
-            for span in req.reading_spans or ():
-                if not 0 <= span.char_start < span.char_end <= len(raw_text):
-                    raise ValueError("Reading span is outside the original text.")
-                start = max(0, source_boundaries[span.char_start] - left_trim)
-                end = min(len(normalized_text), source_boundaries[span.char_end] - left_trim)
-                if end > start:
-                    reading_spans.append(replace(span, char_start=start, char_end=end))
 
         text_max_len = (
             self.default_text_max_len if req.max_text_len is None else int(req.max_text_len)

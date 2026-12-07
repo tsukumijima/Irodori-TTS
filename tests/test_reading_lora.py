@@ -9,7 +9,7 @@ import inspect
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import pytest
 import torch
@@ -32,6 +32,7 @@ from irodori_tts.reading_lora import (
     split_katakana_moras,
     strip_control_tags,
 )
+from irodori_tts.text_normalization import normalize_text_with_char_spans
 from irodori_tts.token_split import RareTokenSplitter, _is_disabled_piece
 from irodori_tts.tokenizer import PretrainedTextTokenizer
 
@@ -314,6 +315,81 @@ def test_synthesize_maps_reading_to_the_original_character(
     [span] = encoded.applied_spans
     assert normalized[span.char_start : span.char_end] == "雨"
     assert span.reading_moras == ("ア", "メ")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "「雨と雪」",
+        "  「雨と雪」  ",
+        "\t【雨と雪】",
+        "[n]　雨と雪",
+        "（雨と雪）？",
+        "雨と雪…...",
+        "ﾃｽﾄの雨",
+    ],
+)
+def test_char_span_normalization_matches_inference_runtime(
+    text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokenizer = _build_unigram_tokenizer()
+    model, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+    runtime = cast(Any, InferenceRuntime.__new__(InferenceRuntime))
+    runtime.key = SimpleNamespace(
+        model_device="cpu", model_precision="fp32", codec_device="cpu", codec_precision="fp32"
+    )
+    runtime.model_cfg = SimpleNamespace(
+        use_caption_condition=False, use_speaker_condition_resolved=False
+    )
+    runtime.model = model
+    runtime.model_device = runtime.codec_device = torch.device("cpu")
+    runtime.watermarker = None
+    runtime.tokenizer = tokenizer
+    runtime.default_text_max_len = runtime.default_caption_max_len = 32
+    runtime._infer_lock = threading.Lock()
+    runtime._text_base_encoder_fn = runtime._text_lora_encoder_fn = None
+    runtime.reading_lora = adapter
+    captured: list[tuple[str, tuple[ReadingSpan, ...]]] = []
+
+    def capture_inputs(plain_text: str, spans: tuple[ReadingSpan, ...], **_kwargs: Any) -> NoReturn:
+        """
+        ランタイムが LoRA へ渡す正規化後の本文と読み指定を記録し、音声生成前に停止する。
+
+        Args:
+            plain_text (str): ランタイムが正規化した本文
+            spans (tuple[ReadingSpan, ...]): 正規化後の位置へ移した読み指定
+            **_kwargs (Any): LoRA へ渡す符号化条件
+
+        Raises:
+            RuntimeError: 入力を記録した場合
+        """
+
+        captured.append((plain_text, tuple(spans)))
+        raise RuntimeError("text encoding recorded")
+
+    monkeypatch.setattr(adapter, "encode_two_pass_spliced", capture_inputs)
+    start = text.index("雨")
+    with pytest.raises(RuntimeError, match="text encoding recorded"):
+        runtime.synthesize(
+            SamplingRequest(
+                text=text, no_ref=True, reading_spans=(ReadingSpan(start, start + 1, ("ア", "メ")),)
+            )
+        )
+
+    # 学習データの整形に使う関数が、推論時と同じ本文と文字範囲を返すことを確認する
+    [(runtime_text, runtime_spans)] = captured
+    normalized_text, mapped_spans = normalize_text_with_char_spans(text, [(start, start + 1)])
+    assert normalized_text == runtime_text
+    assert mapped_spans == [(span.char_start, span.char_end) for span in runtime_spans]
+    assert normalized_text[runtime_spans[0].char_start : runtime_spans[0].char_end] == "雨"
+
+
+def test_char_span_normalization_drops_removed_span_and_rejects_outside_span() -> None:
+    normalized_text, mapped_spans = normalize_text_with_char_spans("雨▼と雪", [(1, 2), (2, 4)])
+    assert normalized_text == "雨と雪"
+    assert mapped_spans == [None, (1, 3)]
+    with pytest.raises(ValueError, match="outside the original text"):
+        normalize_text_with_char_spans("雨と雪", [(2, 4)])
 
 
 @pytest.mark.parametrize("fingerprint_length", [None, 16, 64])
