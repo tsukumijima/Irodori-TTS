@@ -177,6 +177,52 @@ a reference waveform.
 |-----------|---------|-------|
 | `--speaker-uncond-mode` | `mask` | Unconditional speaker formulation for CFG when using `--ref-embed`. `mask`: zero tokens with a false mask (default, lower VRAM). `noise`: Gaussian noise scaled to the standard deviation of the embedding. |
 
+### Rare Token Splitting and Reading/Accent Control (Python API)
+
+These options are available through `irodori_tts.inference_runtime` (`RuntimeKey`,
+`SamplingRequest`, and `InferenceRuntime`). They are not exposed as `infer.py` flags.
+
+| Field | Default | Notes |
+|-------|---------|-------|
+| `RuntimeKey.split_rare_tokens` | `True` | Encodes text with a tokenizer copy in which rare long tokens of `sbintuitions/modernbert-ja-310m` are disabled, so Unigram falls back to shorter, well-trained pieces. The input text is not rewritten. Models that use another tokenizer are not affected. |
+| `SamplingRequest.use_rare_token_split` | `None` | Per-request override of `split_rare_tokens`. `None` follows the runtime setting. |
+| `RuntimeKey.reading_lora_adapter` | `None` | Path to a reading/accent control LoRA `adapter.safetensors` for the text encoder. It is loaded only for checkpoints that use a pretrained text encoder, and the tokenizer must have the `<\|prefix\|>`, `<\|middle\|>`, and `<\|suffix\|>` special tokens. |
+| `SamplingRequest.reading_spans` | `None` | Tuple of `ReadingSpan` (`char_start`, `char_end`, `reading_moras`, optional `hl`, `has_final_drop`) on the raw input text. Spans are moved to the normalized text with `normalize_text_with_char_spans()`, and spans whose characters are removed by normalization are dropped. A span without `hl` specifies the reading only, and a span with `hl` also specifies the High/Low pitch of each mora. |
+| `SamplingRequest.reading_extra_text_to_moras` / `reading_extra_text_hl` | `None` | Callbacks that supply readings and High/Low values for characters added to a span when it is snapped to token boundaries. The built-in kana fallback is used when omitted. |
+
+When `reading_spans` is set and a reading LoRA is loaded, the runtime encodes the text twice and
+splices the results (`ReadingAccentLoRAAdapter.encode_two_pass_spliced()`):
+
+- Pass 1 encodes the plain text with the LoRA disabled. The duration predictor uses this
+  representation, so the predicted duration and every token outside the spans match the
+  request without reading spans.
+- Pass 2 encodes each span as an independent sequence with the LoRA enabled, and the span
+  representations replace the corresponding tokens of pass 1 for the DiT text condition.
+- Spans that contain UTF-8 byte-fallback tokens are replaced with their katakana reading in
+  pass 1 as well, which keeps the duration and the following context stable.
+- Spans that would exceed the text length limit are skipped and reported in
+  `TwoPassEncodedText.skipped_spans`.
+
+The adapter reads `schema_version`, `alpha`, `coencode_contiguous_spans`, and
+`snap_l2_case_particle` from the safetensors metadata. Missing boolean keys default to `False`.
+`coencode_contiguous_spans` encodes spans that touch without any plain token between them in the
+same pass 2 row, and `snap_l2_case_particle` attaches a following one-character case particle to a
+span that specifies the pitch.
+
+Related public helpers:
+
+- `irodori_tts.text_normalization.normalize_text_with_char_spans(text, char_spans)` applies the
+  inference-time normalization and whitespace stripping, and maps character spans on the raw text
+  to the normalized text. Use it to align training data that carries character spans with the
+  text that the runtime actually encodes.
+- `PretrainedTextTokenizer.encode_with_offsets()` returns token IDs with character offsets
+  (`(-1, 0)` for BOS), and `enable_rare_token_split()` / `disable_rare_token_split()` switch the
+  rare token splitting of a tokenizer instance.
+- `InferenceRuntime.set_text_condition_encoders()` registers accelerated pass 1 and pass 2 text
+  encoders, and `InferenceRuntime.set_fixed_inference_modules()` registers modules whose weights
+  are fixed by an external inference backend. A dynamic LoRA adapter that modifies those weights
+  is rejected by `validate_lora_adapter_targets()`.
+
 ### Devices, Precision, and Compilation
 
 | Parameter | Default | Notes |
