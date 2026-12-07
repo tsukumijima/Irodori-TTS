@@ -91,15 +91,19 @@ KEEP_TOKENS = frozenset(
         "産婦人科",
         "行方不明",
         "直射日光",
+        "四日市",
     }
 )
 
 # Above the threshold, but cut across a word boundary so disabling them lets Unigram
 # recover clean frequent sub-words (e.g. "新型コロナ|ウイルス" instead of "新型コロナウイル|ス").
+# "市南区" splits municipality-ward boundaries like "横浜市南区" into "横浜|市南区", so disabling it
+# restores "横浜市|南区".
 FORCE_DISABLE_TOKENS = frozenset(
     {
         "新型コロナウイル",
         "コミュニケーショ",
+        "市南区",
     }
 )
 
@@ -251,36 +255,58 @@ class RareTokenSplitter:
         self.tokenizer.no_truncation()
 
         # 強制分割の対象語について、部分トークン ID 列と各部分トークンの文字長を事前解決する
-        ## 先頭 `▁` 付き語彙も同じ分割先へ登録し、空白直後に出現する語彙のすり抜けを防ぐ
+        ## 先頭 `▁` 付き語彙は先頭ピースにも `▁` 付き ID を優先解決し、空白情報の欠落と低スコア ID 誤選択を防ぐ
+        unk_id_raw = model.get("unk_id")
+        unk_id: int | None = int(unk_id_raw) if isinstance(unk_id_raw, int) else None
         self.forced: dict[int, tuple[int, ...]] = {}
         self.forced_piece_lengths: dict[int, tuple[int, ...]] = {}
         for word, pieces in FORCE_SPLITS.items():
-            candidate_word_ids: list[int] = []
             for surface_key in (word, f"▁{word}"):
-                word_id = self.tokenizer.token_to_id(surface_key)
-                if word_id is not None and int(word_id) not in candidate_word_ids:
-                    candidate_word_ids.append(int(word_id))
-            if len(candidate_word_ids) == 0:
-                continue
-            ids: list[int] = []
-            piece_lengths: list[int] = []
-            total_length = 0
-            for piece in pieces:
-                piece_id = self.tokenizer.token_to_id(piece)
-                if piece_id is not None:
-                    ids.append(int(piece_id))
-                    piece_lengths.append(len(piece))
-                    total_length += len(piece)
+                word_id_raw = self.tokenizer.token_to_id(surface_key)
+                if word_id_raw is None:
                     continue
-                encoding = self.tokenizer.encode(piece, add_special_tokens=False)
-                for token_id, (start, end) in zip(encoding.ids, encoding.offsets, strict=True):
-                    if start != end:
-                        ids.append(int(token_id))
-                        piece_len = int(end) - int(start)
-                        piece_lengths.append(piece_len)
-                        total_length += piece_len
-            if total_length == len(word):
-                for word_id in candidate_word_ids:
+                word_id = int(word_id_raw)
+                if word_id in self.forced:
+                    continue
+                has_leading_space = surface_key.startswith("▁")
+                ids: list[int] = []
+                piece_lengths: list[int] = []
+                total_length = 0
+                valid = True
+                for piece_index, piece in enumerate(pieces):
+                    piece_id = (
+                        self.tokenizer.token_to_id(f"▁{piece}")
+                        if has_leading_space is True and piece_index == 0
+                        else None
+                    )
+                    if piece_id is None:
+                        piece_id = self.tokenizer.token_to_id(piece)
+                    if piece_id is not None:
+                        piece_id_int = int(piece_id)
+                        if unk_id is not None and piece_id_int == unk_id:
+                            valid = False
+                            break
+                        ids.append(piece_id_int)
+                        piece_lengths.append(len(piece))
+                        total_length += len(piece)
+                        continue
+                    encoding = self.tokenizer.encode(piece, add_special_tokens=False)
+                    piece_added = 0
+                    for token_id, (start, end) in zip(encoding.ids, encoding.offsets, strict=True):
+                        token_id_int = int(token_id)
+                        if unk_id is not None and token_id_int == unk_id:
+                            valid = False
+                            break
+                        if start != end:
+                            ids.append(token_id_int)
+                            piece_len = int(end) - int(start)
+                            piece_lengths.append(piece_len)
+                            total_length += piece_len
+                            piece_added += 1
+                    if valid is False or piece_added == 0:
+                        valid = False
+                        break
+                if valid is True and total_length == len(word):
                     self.forced[word_id] = tuple(ids)
                     self.forced_piece_lengths[word_id] = tuple(piece_lengths)
 
@@ -330,8 +356,14 @@ class RareTokenSplitter:
             piece_lengths = self.forced_piece_lengths[token_id]
             expected_length = sum(piece_lengths)
             actual_span_length = max(0, end - start)
+            # 正規化で1文字が複数文字トークンへ展開された場合などは、空オフセットを避けるため元の区間を共有する
+            if actual_span_length < expected_length:
+                for piece_id in forced_ids:
+                    ids.append(piece_id)
+                    offsets.append((start, end))
+                continue
             # 先頭に空白 (`▁`) を含む語彙では先頭の余白長を最初の部分トークンへ寄せ、後半オフセットのずれを防ぐ
-            leading_extra = max(0, actual_span_length - expected_length)
+            leading_extra = actual_span_length - expected_length
             cursor = start
             for piece_index, (piece_id, piece_len) in enumerate(
                 zip(forced_ids, piece_lengths, strict=True)

@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -20,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from .limits import InputLimitExceededError
 from .model import TextToLatentRFDiT
 from .tokenizer import PretrainedTextTokenizer
 
@@ -33,8 +36,13 @@ DEFAULT_READING_LORA_ALPHA = 32.0
 
 _SMALL_KANA = frozenset("ァィゥェォャュョヮヵヶ")
 _L2_CASE_PARTICLES = frozenset("がをにへでとはも")
+# 隣接トークンのレベル1スパン同士を1タグへ統合する際の合体後モーラ数上限
+## 「日出」+「IC」(6モーラ) や「小規模」+「事業者」(8モーラ) のような短い複合語境界は統合しつつ、
+## 連続する地名スパンなどが10〜20モーラ超の1タグへ癒着して読み崩れを起こすのを防ぐ
+_MAX_ADJACENT_L1_MERGE_MORAS = 8
 _TRUE_METADATA_VALUES = frozenset({"1", "true", "yes", "on"})
-_KANA_ONLY_RE = re.compile(r"^[ぁ-んァ-ヶー]+$")
+_KANA_ONLY_RE = re.compile(r"^[ぁ-ゖァ-ヶー]+$")
+_KANJI_RE = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\U00020000-\U000323AF々〆]")
 _BYTE_FALLBACK_TOKEN_RE = re.compile(r"^<0x[0-9A-Fa-f]{2}>$")
 _TAG_ESCAPE_RE = re.compile(
     "|".join(re.escape(token) for token in (TAG_PREFIX, TAG_MIDDLE, TAG_SUFFIX))
@@ -278,6 +286,9 @@ def _default_extra_text_to_moras(extra_text: str, _full_text: str, _char_start: 
 
     Returns:
         list[str]: 変換後のカタカナモーラ列
+
+    Raises:
+        ValueError: 漢字の補完に文脈付きの読みが必要な場合
     """
 
     if extra_text == "は":
@@ -286,6 +297,12 @@ def _default_extra_text_to_moras(extra_text: str, _full_text: str, _char_start: 
         return ["エ"]
     if extra_text == "を":
         return ["オ"]
+    # 漢字をモーラに混ぜると、読みタグの中で熟語の残りが別の語として解釈される
+    if _KANJI_RE.search(extra_text) is not None:
+        raise ValueError(
+            f"Specify a reading for the entire word containing {extra_text!r} "
+            "or supply context-aware reading alignment."
+        )
     return split_katakana_moras(extra_text)
 
 
@@ -463,7 +480,11 @@ class ReadingAccentLoRAAdapter:
         prefix_id = hf_tokenizer.convert_tokens_to_ids(TAG_PREFIX)
         middle_id = hf_tokenizer.convert_tokens_to_ids(TAG_MIDDLE)
         suffix_id = hf_tokenizer.convert_tokens_to_ids(TAG_SUFFIX)
-        if not all(isinstance(tid, int) and tid >= 0 for tid in (prefix_id, middle_id, suffix_id)):
+        tag_ids = (prefix_id, middle_id, suffix_id)
+        if len(set(tag_ids)) != len(tag_ids) or not all(
+            isinstance(token_id, int) and token_id > 0 and token_id != hf_tokenizer.unk_token_id
+            for token_id in tag_ids
+        ):
             raise ValueError(
                 "Tokenizer is missing required reading control special tokens "
                 f"({TAG_PREFIX}, {TAG_MIDDLE}, {TAG_SUFFIX})."
@@ -496,6 +517,33 @@ class ReadingAccentLoRAAdapter:
             if snap_l2_case_particle is not None
             else _parse_metadata_bool(raw_metadata, "snap_l2_case_particle", default=False)
         )
+        # 学習時に低頻度長トークン分割を有効化していたか・分割器の指紋をメタデータから保持する
+        raw_split_rare = raw_metadata.get("split_rare_tokens")
+        self.split_rare_tokens: bool | None = (
+            None
+            if raw_split_rare is None
+            else raw_split_rare.strip().lower() in _TRUE_METADATA_VALUES
+        )
+        raw_split_sha = raw_metadata.get("token_split_sha256")
+        self.token_split_sha256: str | None = (
+            raw_split_sha.strip()
+            if raw_split_sha is not None and raw_split_sha.strip() != ""
+            else None
+        )
+        # 学習時の指紋がある場合は、分割器のソースと照合してからモデルへアダプタを取り付ける
+        ## メタデータには SHA-256 の先頭16桁を保存する学習コードもある
+        if self.token_split_sha256 is not None:
+            splitter = tokenizer.rare_token_splitter
+            if splitter is None:
+                raise ValueError("Reading LoRA adapter requires a rare token splitter.")
+            actual_sha256 = hashlib.sha256(
+                Path(inspect.getfile(type(splitter))).read_bytes()
+            ).hexdigest()
+            if self.token_split_sha256 not in (actual_sha256[:16], actual_sha256):
+                raise ValueError(
+                    f"Reading LoRA token_split_sha256 mismatch: adapter={self.token_split_sha256}, "
+                    f"runtime={actual_sha256}."
+                )
         self.prefix_id = int(prefix_id)
         self.middle_id = int(middle_id)
         self.suffix_id = int(suffix_id)
@@ -768,9 +816,9 @@ class ReadingAccentLoRAAdapter:
         tok_offset_start = 1 if self.tokenizer.add_bos is True else 0
         # 各スパンが重なる原文トークン範囲を先に求め、結合すべき指定同士を1クラスタへまとめる
         ## 1. 同一トークンを共有する重複 (例: 「東京大学」の「東京」+「大学」) は必ず1クラスタへ統合する
-        ## 2. 隣接トークン同士は、元文字上で隙間なく直結し両方とも Level 1 (読みのみ) のときだけ統合する
-        ##    (例: 「日出」+「IC」は統合して境界脱落を防ぎ、「今日も」L1 +「1日」L2 や
-        ##     「1日」L2 +「2回」L2 のような別句同士は分離して学習分布外の複数句癒着タグを防ぐ)
+        ## 2. 隣接トークン同士は、元文字上で隙間なく直結し両方とも Level 1 (読みのみ) で、
+        ##    トークン境界のはみ出し補完を含めた合体後モーラ数が上限以内のときだけ統合する
+        ##    例: 「日出」+「IC」は統合して境界脱落を防ぎ、連続地名や L1 + L2 の別句同士は分離して癒着タグを防ぐ
         clusters: list[dict[str, Any]] = []
         for span in sorted(spans, key=lambda item: (item.char_start, item.char_end)):
             if span.char_end <= span.char_start or len(span.reading_moras) == 0:
@@ -792,13 +840,47 @@ class ReadingAccentLoRAAdapter:
                     # 同一トークンを共有する重複スパンは必ず同じクラスタへ統合する
                     should_merge = True
                 elif tok_start == prev_tok_end:
-                    prev_last_span: ReadingSpan = prev_cluster["spans"][-1]
+                    prev_spans: list[ReadingSpan] = prev_cluster["spans"]
+                    prev_last_span = prev_spans[-1]
                     if (
                         prev_last_span.char_end == span.char_start
-                        and prev_last_span.hl is None
+                        and all(prev_span.hl is None for prev_span in prev_spans) is True
                         and span.hl is None
                     ):
-                        should_merge = True
+                        # 左端・右端のトークン境界はみ出し補完も含めた合体後モーラ数が上限以内のときだけ統合する
+                        prev_tok_start = int(prev_cluster["tok_start"])
+                        left_snap_start = char_offsets[prev_tok_start][0]
+                        left_extra_moras = (
+                            len(
+                                extra_text_to_moras(
+                                    plain_text[left_snap_start : prev_spans[0].char_start],
+                                    plain_text,
+                                    left_snap_start,
+                                )
+                            )
+                            if left_snap_start < prev_spans[0].char_start
+                            else 0
+                        )
+                        right_snap_end = char_offsets[tok_end - 1][1]
+                        right_extra_moras = (
+                            len(
+                                extra_text_to_moras(
+                                    plain_text[span.char_end : right_snap_end],
+                                    plain_text,
+                                    span.char_end,
+                                )
+                            )
+                            if span.char_end < right_snap_end
+                            else 0
+                        )
+                        merged_mora_count = (
+                            left_extra_moras
+                            + sum(len(prev_span.reading_moras) for prev_span in prev_spans)
+                            + len(span.reading_moras)
+                            + right_extra_moras
+                        )
+                        if merged_mora_count <= _MAX_ADJACENT_L1_MERGE_MORAS:
+                            should_merge = True
             if should_merge is True:
                 clusters[-1]["tok_end"] = max(int(clusters[-1]["tok_end"]), tok_end)
                 clusters[-1]["spans"].append(span)
@@ -1333,6 +1415,9 @@ class ReadingAccentLoRAAdapter:
 
         Returns:
             TwoPassEncodedText: スパン結合済み状態・原文状態・適用スパン一覧
+
+        Raises:
+            InputLimitExceededError: 原文、タグ展開、またはスプライス後の系列が上限を超えた場合
         """
 
         target_device = (
@@ -1345,13 +1430,15 @@ class ReadingAccentLoRAAdapter:
             if coencode_contiguous_spans is None
             else bool(coencode_contiguous_spans)
         )
+        output_limit = min(max_length, pad_to_length) if pad_to_length is not None else max_length
         plain_ids, char_offsets = self.tokenizer.encode_with_offsets(
             plain_text,
             use_rare_token_split=use_rare_token_split,
         )
-        if len(plain_ids) > max_length:
-            plain_ids = plain_ids[:max_length]
-            char_offsets = char_offsets[:max_length]
+        if len(plain_ids) > output_limit:
+            raise InputLimitExceededError(
+                name="text_tokens", actual=len(plain_ids), limit=output_limit
+            )
 
         snapped = self.snap_spans_to_plain_tokens(
             plain_text,
@@ -1375,9 +1462,10 @@ class ReadingAccentLoRAAdapter:
                 pass1_text,
                 use_rare_token_split=use_rare_token_split,
             )
-            if len(plain_ids) > max_length:
-                plain_ids = plain_ids[:max_length]
-                char_offsets = char_offsets[:max_length]
+            if len(plain_ids) > output_limit:
+                raise InputLimitExceededError(
+                    name="reading_text_tokens", actual=len(plain_ids), limit=output_limit
+                )
             # 語末同音・尾高・格助詞の境界延長は初回スナップで適用済みのため、再整列では二重取り込みを防ぐ
             snapped = self.snap_spans_to_plain_tokens(
                 pass1_text,
@@ -1390,6 +1478,69 @@ class ReadingAccentLoRAAdapter:
             )
 
         plain_len = len(plain_ids)
+        # タグを展開した実際のトークン列で、符号化前に全スパンを配置する
+        raw_clusters = (
+            self._group_contiguous_span_clusters(snapped)
+            if use_coencode is True
+            else [[span] for span in snapped]
+        )
+        cluster_sequences: list[tuple[list[int], list[tuple[SnappedReadingSpan, list[int]]]]] = []
+
+        for cluster in raw_clusters:
+            built = self._build_cluster_sequence(plain_ids, cluster, max_length=max_length)
+            if built is not None:
+                tagged_ids, _, per_span_visible = built
+                cluster_sequences.append((tagged_ids, per_span_visible))
+                continue
+            # タグへの置換で短くなるスパンもあるため、全スパンを収められる境界を末尾から求める
+            token_deltas = [0]
+            for span in cluster:
+                tag_ids, visible_mask = self._build_span_tokens(plain_ids, span)
+                if any(visible_mask) is False:
+                    raise ValueError("A reading span must encode to at least one visible token.")
+                token_deltas.append(
+                    token_deltas[-1] + len(tag_ids) - (span.tok_end - span.tok_start)
+                )
+            required_limits = [plain_len] * (len(cluster) + 1)
+            split_ends = [0] * len(cluster)
+            for start in range(len(cluster) - 1, -1, -1):
+                required_limits[start] = plain_len + token_deltas[-1] - token_deltas[start]
+                for end in range(len(cluster), start, -1):
+                    row_length = plain_len + token_deltas[end] - token_deltas[start]
+                    required = max(row_length, required_limits[end])
+                    required_limits[start] = min(required_limits[start], required)
+                    if split_ends[start] == 0 and required <= max_length:
+                        split_ends[start] = end
+            if split_ends[0] == 0:
+                raise InputLimitExceededError(
+                    name="reading_text_tokens",
+                    actual=required_limits[0],
+                    limit=max_length,
+                )
+
+            # 後続も収まる候補のうち最も長い区間を選び、隣接スパンの文脈をできるだけ共有する
+            start = 0
+            while start < len(cluster):
+                end = split_ends[start]
+                built = self._build_cluster_sequence(
+                    plain_ids, cluster[start:end], max_length=max_length
+                )
+                assert built is not None
+                tagged_ids, _, per_span_visible = built
+                cluster_sequences.append((tagged_ids, per_span_visible))
+                start = end
+
+        # 読みの差し込みで増減するトークン数を集計し、全文が入ることを確かめる
+        spliced_length = plain_len + sum(
+            len(visible_indices) - (span.tok_end - span.tok_start)
+            for _, per_span_visible in cluster_sequences
+            for span, visible_indices in per_span_visible
+        )
+        if spliced_length > output_limit:
+            raise InputLimitExceededError(
+                name="reading_text_tokens", actual=spliced_length, limit=output_limit
+            )
+
         plain_input_ids = torch.tensor([plain_ids], dtype=torch.long, device=target_device)
         plain_input_mask = torch.ones((1, plain_len), dtype=torch.bool, device=target_device)
 
@@ -1403,47 +1554,6 @@ class ReadingAccentLoRAAdapter:
                 enable_lora=False,
             )
 
-        # 各クラスタ (共符号化 OFF 時は単一スパン) のパス2入力を組み立て、max_length に収まる範囲で採用する
-        raw_clusters = (
-            self._group_contiguous_span_clusters(snapped)
-            if use_coencode is True
-            else [[span] for span in snapped]
-        )
-        cluster_sequences: list[tuple[list[int], list[tuple[SnappedReadingSpan, list[int]]]]] = []
-        skipped_spans: list[SnappedReadingSpan] = []
-
-        for cluster in raw_clusters:
-            built = self._build_cluster_sequence(plain_ids, cluster, max_length=max_length)
-            if built is not None:
-                tagged_ids, _, per_span_visible = built
-                cluster_sequences.append((tagged_ids, per_span_visible))
-                continue
-            if len(cluster) == 1:
-                skipped_spans.append(cluster[0])
-                continue
-            # クラスタ全体が max_length を超える場合のみ、収まる極大連続部分クラスタへ分割してフォールバックする
-            cursor_idx = 0
-            while cursor_idx < len(cluster):
-                best_end = cursor_idx
-                best_built = None
-                for end_idx in range(cursor_idx + 1, len(cluster) + 1):
-                    candidate = self._build_cluster_sequence(
-                        plain_ids,
-                        cluster[cursor_idx:end_idx],
-                        max_length=max_length,
-                    )
-                    if candidate is None:
-                        break
-                    best_end = end_idx
-                    best_built = candidate
-                if best_built is not None:
-                    tagged_ids, _, per_span_visible = best_built
-                    cluster_sequences.append((tagged_ids, per_span_visible))
-                    cursor_idx = best_end
-                else:
-                    skipped_spans.append(cluster[cursor_idx])
-                    cursor_idx += 1
-
         if len(cluster_sequences) == 0:
             padded_plain, padded_plain_mask = self._pad_state_and_mask(
                 plain_state_active,
@@ -1456,7 +1566,6 @@ class ReadingAccentLoRAAdapter:
                 plain_state=padded_plain,
                 plain_mask=padded_plain_mask,
                 applied_spans=(),
-                skipped_spans=tuple(skipped_spans),
             )
 
         # 全クラスタを右パディングで1バッチへまとめ、パス2 (LoRA ON) を一括実行する
@@ -1484,7 +1593,7 @@ class ReadingAccentLoRAAdapter:
         else:
             batch_states = self._encode_eager(batch_ids, batch_mask, enable_lora=True)
 
-        # パス2から各スパンの可視カナ表現だけを取り出し、スプライス後の総長が上限に収まる範囲で差し込む
+        # パス2から各スパンの可視カナ表現だけを取り出す
         span_inner_map: dict[int, tuple[SnappedReadingSpan, torch.Tensor]] = {}
         for row_index, (_, per_span_visible) in enumerate(cluster_sequences):
             for span, visible_indices in per_span_visible:
@@ -1496,29 +1605,17 @@ class ReadingAccentLoRAAdapter:
 
         chunks: list[torch.Tensor] = []
         applied_spans: list[SnappedReadingSpan] = []
-        current_length = 0
         tok_index = 0
         while tok_index < plain_len:
             entry = span_inner_map.get(tok_index)
             if entry is not None:
                 span, inner_state = entry
-                remaining_plain = plain_len - span.tok_end
-                # 差し込み後に max_length を超えるスパンは原文トークンへ戻して文末欠落を防ぐ
-                if current_length + int(inner_state.shape[0]) + remaining_plain <= max_length:
-                    chunks.append(inner_state)
-                    applied_spans.append(span)
-                    current_length += int(inner_state.shape[0])
-                    tok_index = span.tok_end
-                    continue
-                orig_slice = plain_state_active[0, span.tok_start : span.tok_end, :]
-                chunks.append(orig_slice)
-                skipped_spans.append(span)
-                current_length += int(orig_slice.shape[0])
+                chunks.append(inner_state)
+                applied_spans.append(span)
                 tok_index = span.tok_end
                 continue
 
             chunks.append(plain_state_active[0, tok_index : tok_index + 1, :])
-            current_length += 1
             tok_index += 1
 
         spliced_active = torch.cat(chunks, dim=0).unsqueeze(0)
@@ -1543,7 +1640,6 @@ class ReadingAccentLoRAAdapter:
             plain_state=plain_state,
             plain_mask=plain_mask,
             applied_spans=tuple(applied_spans),
-            skipped_spans=tuple(skipped_spans),
         )
 
     @staticmethod

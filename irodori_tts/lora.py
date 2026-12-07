@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from safetensors import safe_open
 
 from .config import TrainConfig
 from .model import TextToLatentRFDiT
@@ -296,6 +297,50 @@ def is_lora_adapter_dir(path: str | Path) -> bool:
     if not (candidate / LORA_ADAPTER_CONFIG_NAME).is_file():
         return False
     return any((candidate / name).is_file() for name in LORA_ADAPTER_STATE_NAMES)
+
+
+def validate_lora_adapter_targets(
+    adapter_path: str,
+    fixed_modules: Mapping[str, torch.nn.Module],
+) -> None:
+    """
+    動的アダプターが、推論バックエンドに固定された重みを変更しないことを検証する。
+
+    Args:
+        adapter_path (str): 解決済みアダプターディレクトリ
+        fixed_modules (Mapping[str, torch.nn.Module]): 重みを固定したモジュール名と元モジュール
+
+    Raises:
+        ValueError: 固定済みの重みがアダプターの変更対象に含まれる場合
+    """
+
+    # PEFT の保存済みテンソル名から、低ランク差分と置換される重み・バイアスの対象を得る
+    adapter_directory = Path(adapter_path)
+    safetensors_path = adapter_directory / LORA_ADAPTER_STATE_NAMES[0]
+    if safetensors_path.is_file() is True:
+        with safe_open(safetensors_path, framework="pt", device="cpu") as adapter_file:
+            tensor_names = adapter_file.keys()
+    else:
+        state_dict = torch.load(
+            adapter_directory / LORA_ADAPTER_STATE_NAMES[1], map_location="meta", weights_only=True
+        )
+        tensor_names = list(state_dict)
+
+    fixed_parameters = {
+        f"{name}.{parameter_name}"
+        for name, module in fixed_modules.items()
+        for parameter_name, _ in module.named_parameters(recurse=False)
+    }
+    for tensor_name in tensor_names:
+        name = tensor_name.removeprefix("base_model.model.")
+        module_name, separator, _ = name.partition(".lora_")
+        if separator == "":
+            module_name = name.rpartition(".")[0]
+            module_name = module_name.removesuffix(".base_layer")
+            module_name = module_name.removesuffix(".original_module")
+            module_name = module_name.removesuffix(".modules_to_save")
+        if module_name in fixed_modules or module_name in fixed_parameters:
+            raise ValueError(f"Dynamic LoRA targets a fixed inference module: {module_name}.")
 
 
 def load_lora_adapter(

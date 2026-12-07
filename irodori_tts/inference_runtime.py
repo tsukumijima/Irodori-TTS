@@ -8,9 +8,9 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
-from contextlib import nullcontext
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,13 @@ from safetensors.torch import load_file as load_safetensors_file
 from .codec import DACVAECodec, patchify_latent, unpatchify_latent
 from .config import ModelConfig, merge_dataclass_overrides
 from .duration import build_duration_features
-from .lora import checkpoint_state_uses_lora, is_lora_adapter_dir, load_lora_adapter
+from .limits import InputLimitExceededError as InputLimitExceededError
+from .lora import (
+    checkpoint_state_uses_lora,
+    is_lora_adapter_dir,
+    load_lora_adapter,
+    validate_lora_adapter_targets,
+)
 from .model import EncodedConditions, TextToLatentRFDiT
 from .quantization import (
     is_torchao_quantized_state_dict,
@@ -133,18 +139,6 @@ class ContextCapacityExceededError(ValueError):
         self.text_tokens = text_tokens
         self.speaker_tokens = speaker_tokens
         self.caption_tokens = caption_tokens
-
-
-class InputLimitExceededError(ValueError):
-    """
-    入力がチェックポイントの学習時上限を超えたことを表す。
-    """
-
-    def __init__(self, *, name: str, actual: int, limit: int) -> None:
-        super().__init__(f"Input limit exceeded: {name}={actual}, limit={limit}.")
-        self.name = name
-        self.actual = actual
-        self.limit = limit
 
 
 @dataclass(frozen=True)
@@ -960,6 +954,8 @@ class InferenceRuntime:
         self._infer_lock = threading.Lock()
         self._model_dtype = next(self.model.parameters()).dtype
         self._lora_adapter_names: dict[str, str] = {}
+        self._fixed_inference_modules: dict[str, torch.nn.Module] = {}
+        self._is_dynamic_lora_active = False
         self._reference_condition_cache: OrderedDict[_ReferenceCacheKey, ReferenceCondition] = (
             OrderedDict()
         )
@@ -1005,6 +1001,27 @@ class InferenceRuntime:
 
         self._text_base_encoder_fn = base_fn
         self._text_lora_encoder_fn = lora_fn
+
+    def set_fixed_inference_modules(self, modules: Mapping[str, torch.nn.Module]) -> None:
+        """
+        外部バックエンドが重みを固定したモジュールを登録する。
+
+        Args:
+            modules (Mapping[str, torch.nn.Module]): 元モデル上のモジュール名とインスタンス
+        """
+
+        self._fixed_inference_modules = dict(modules)
+
+    @property
+    def is_dynamic_lora_active(self) -> bool:
+        """
+        推論ロック内の計算に動的 LoRA が適用されているかを返す。
+
+        Returns:
+            bool: 現在実行中の計算に動的アダプターを適用している場合は True
+        """
+
+        return self._is_dynamic_lora_active
 
     @property
     def sample_rate(self) -> int:
@@ -1289,7 +1306,21 @@ class InferenceRuntime:
             caption_tokens=int(caption_lengths[maximum_index].item()),
         )
 
-    def _resolve_lora_adapter_path(self, adapter_path: str | None) -> str | None:
+    def resolve_lora_adapter_path(self, adapter_path: str | None) -> str | None:
+        """
+        動的アダプターの指定を検証し、キャッシュで共有できる実パスを返す。
+
+        Args:
+            adapter_path (str | None): リクエストで受け取ったアダプター指定
+
+        Returns:
+            str | None: アダプターの実パス。ベースモデルを使う場合は None
+
+        Raises:
+            FileNotFoundError: アダプターディレクトリが存在しない場合
+            ValueError: アダプターの形式が不正、または固定した重みを対象とする場合
+        """
+
         if adapter_path is None:
             return None
         raw = str(adapter_path).strip()
@@ -1303,13 +1334,17 @@ class InferenceRuntime:
             raise ValueError(
                 f"LoRA adapter directory must contain adapter_config.json and adapter weights: {path}"
             )
-        return str(path.resolve())
+        resolved_path = str(path.resolve())
+        if self._fixed_inference_modules and resolved_path not in self._lora_adapter_names:
+            validate_lora_adapter_targets(resolved_path, self._fixed_inference_modules)
+        return resolved_path
 
     @staticmethod
     def _adapter_name_for_path(path: str) -> str:
         digest = hashlib.sha1(path.encode("utf-8")).hexdigest()[:16]
         return f"runtime_{digest}"
 
+    @contextmanager
     def _prepare_lora_for_request(
         self,
         adapter_path: str | None,
@@ -1317,11 +1352,24 @@ class InferenceRuntime:
         messages: list[str],
         stage_timings: list[tuple[str, float]],
         log_fn: Callable[[str], None],
-    ) -> Any:
-        should_time = adapter_path is not None and str(adapter_path).strip() != ""
+    ) -> Iterator[None]:
+        """
+        推論ロックの内側で要求のアダプターを有効化し、適用範囲を管理する。
+
+        Args:
+            adapter_path (str | None): 検証済みアダプターパス
+            messages (list[str]): アダプター選択の診断メッセージの格納先
+            stage_timings (list[tuple[str, float]]): アダプター切り替えにかかった時間の格納先
+            log_fn (Callable[[str], None]): 診断ログの出力先
+
+        Yields:
+            None: アダプター選択後のモデルで実行できる範囲
+        """
+
+        should_time = adapter_path is not None
         t0 = _measure_start(self.model_device) if should_time else None
         try:
-            return self._prepare_lora_for_request_inner(
+            adapter_scope = self._prepare_lora_for_request_inner(
                 adapter_path,
                 messages=messages,
                 log_fn=log_fn,
@@ -1331,6 +1379,13 @@ class InferenceRuntime:
                 stage_sec = _measure_end(self.model_device, t0)
                 stage_timings.append(("prepare_lora", stage_sec))
                 log_fn(f"[runtime] prepare_lora: {stage_sec * 1000.0:.1f} ms")
+        # 捕捉済み CUDA Graph を持つバックエンドも、この範囲内の条件計算には有効な重みを使う
+        with adapter_scope:
+            self._is_dynamic_lora_active = adapter_path is not None
+            try:
+                yield
+            finally:
+                self._is_dynamic_lora_active = False
 
     def _prepare_lora_for_request_inner(
         self,
@@ -1339,7 +1394,7 @@ class InferenceRuntime:
         messages: list[str],
         log_fn: Callable[[str], None],
     ) -> Any:
-        resolved_path = self._resolve_lora_adapter_path(adapter_path)
+        resolved_path = adapter_path
         if resolved_path is None:
             disable_adapter = getattr(self.model, "disable_adapter", None)
             if callable(disable_adapter):
@@ -1371,11 +1426,13 @@ class InferenceRuntime:
             torch_device=str(self.model_device),
         )
         self._lora_adapter_names[resolved_path] = adapter_name
-        self.model = _move_inference_module(
-            self.model,
-            device=self.model_device,
-            dtype=self._model_dtype,
-        )
+        # 外部バックエンドが重みを固定する場合、PEFT は対象の重みと同じデバイスにアダプターを配置する
+        if len(self._fixed_inference_modules) == 0:
+            self.model = _move_inference_module(
+                self.model,
+                device=self.model_device,
+                dtype=self._model_dtype,
+            )
         self.model.eval()
         return nullcontext()
 
@@ -1548,7 +1605,7 @@ class InferenceRuntime:
                 "Reference encoding requires ref_wav, ref_wavs, ref_latent, ref_latents, or no_ref."
             )
 
-        lora_adapter = self._resolve_lora_adapter_path(request.lora_adapter)
+        lora_adapter = self.resolve_lora_adapter_path(request.lora_adapter)
         messages: list[str] = []
         with self._infer_lock, torch.inference_mode():
             latent, mask = self._load_reference_latent(
@@ -1602,10 +1659,16 @@ class InferenceRuntime:
         if self.model_cfg.use_speaker_condition_resolved is False:
             raise RuntimeError("Speaker conditioning is disabled for this checkpoint.")
 
-        lora_adapter = self._resolve_lora_adapter_path(request.lora_adapter)
+        lora_adapter = self.resolve_lora_adapter_path(request.lora_adapter)
         messages: list[str] = []
-        # 通常合成と同じロック内で計算し、CUDA のモデル実行と参照読込を直列化する
-        with self._infer_lock, torch.inference_mode():
+        # 通常合成と同じロックとアダプターの適用範囲で話者状態を計算する
+        with (
+            self._infer_lock,
+            self._prepare_lora_for_request(
+                lora_adapter, messages=messages, stage_timings=[], log_fn=lambda _: None
+            ),
+            torch.inference_mode(),
+        ):
             # Speaker Inversion は保存済み状態をモデルの dtype とデバイスへ展開するだけでよい
             if request.ref_embed is not None:
                 state, mask = self._load_speaker_embedding_condition(
@@ -1669,9 +1732,15 @@ class InferenceRuntime:
         if self.model_cfg.use_speaker_condition_resolved is False:
             raise RuntimeError("Speaker conditioning is disabled for this checkpoint.")
 
-        lora_adapter = self._resolve_lora_adapter_path(request.lora_adapter)
+        lora_adapter = self.resolve_lora_adapter_path(request.lora_adapter)
         messages: list[str] = []
-        with self._infer_lock, torch.inference_mode():
+        with (
+            self._infer_lock,
+            self._prepare_lora_for_request(
+                lora_adapter, messages=messages, stage_timings=[], log_fn=lambda _: None
+            ),
+            torch.inference_mode(),
+        ):
             ref_latent, ref_mask = self._load_reference_latent(
                 req=request,
                 lora_adapter=lora_adapter,
@@ -2288,9 +2357,22 @@ class InferenceRuntime:
             )
 
         raw_text = str(req.text)
-        normalized_text = normalize_text(raw_text).strip()
+        reading_spans: list[ReadingSpan] = []
+        source_boundaries: list[int] | None = [] if req.reading_spans else None
+        untrimmed_text = normalize_text(raw_text, source_boundaries=source_boundaries)
+        normalized_text = untrimmed_text.strip()
         if normalized_text == "":
             raise ValueError("text became empty after normalization.")
+        if source_boundaries is not None:
+            # 正規化と空白除去を適用した位置へ、原文上の読み指定を移す
+            left_trim = len(untrimmed_text) - len(untrimmed_text.lstrip())
+            for span in req.reading_spans or ():
+                if not 0 <= span.char_start < span.char_end <= len(raw_text):
+                    raise ValueError("Reading span is outside the original text.")
+                start = max(0, source_boundaries[span.char_start] - left_trim)
+                end = min(len(normalized_text), source_boundaries[span.char_end] - left_trim)
+                if end > start:
+                    reading_spans.append(replace(span, char_start=start, char_end=end))
 
         text_max_len = (
             self.default_text_max_len if req.max_text_len is None else int(req.max_text_len)
@@ -2398,7 +2480,7 @@ class InferenceRuntime:
                 "Expected one of: independent, joint, alternating."
             )
 
-        lora_adapter = self._resolve_lora_adapter_path(req.lora_adapter)
+        lora_adapter = self.resolve_lora_adapter_path(req.lora_adapter)
         (
             cfg_scale_text,
             cfg_scale_caption,
@@ -2431,7 +2513,7 @@ class InferenceRuntime:
         with (
             self._infer_lock,
             self._prepare_lora_for_request(
-                req.lora_adapter,
+                lora_adapter,
                 messages=messages,
                 stage_timings=stage_timings,
                 log_fn=_log,
@@ -2454,7 +2536,7 @@ class InferenceRuntime:
             text_mask_override: torch.Tensor | None = None
             duration_text_state_override: torch.Tensor | None = None
             duration_text_mask_override: torch.Tensor | None = None
-            if req.reading_spans and self.reading_lora is not None:
+            if reading_spans and self.reading_lora is not None:
                 t0_reading = _measure_start(self.model_device)
                 encode_kwargs: dict[str, Any] = {
                     "max_length": text_max_len,
@@ -2470,7 +2552,7 @@ class InferenceRuntime:
                     encode_kwargs["extra_text_hl"] = req.reading_extra_text_hl
                 two_pass = self.reading_lora.encode_two_pass_spliced(
                     normalized_text,
-                    req.reading_spans,
+                    reading_spans,
                     **encode_kwargs,
                 )
                 spliced_state = two_pass.spliced_state.to(
@@ -2496,12 +2578,8 @@ class InferenceRuntime:
                 stage_timings.append(("encode_reading_spans", reading_sec))
                 _log(
                     f"[runtime] encode_reading_spans: {reading_sec * 1000.0:.1f} ms "
-                    f"(applied_spans={len(two_pass.applied_spans)}, skipped_spans={len(two_pass.skipped_spans)})"
+                    f"(applied_spans={len(two_pass.applied_spans)})"
                 )
-                if len(two_pass.skipped_spans) > 0:
-                    messages.append(
-                        f"warning: {len(two_pass.skipped_spans)} reading span(s) exceeded max_text_len={text_max_len} and were skipped."
-                    )
             caption_ids = None
             caption_mask = None
             caption_state_override = None

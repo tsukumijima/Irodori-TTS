@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 import torch
+from torch import nn
 
 import irodori_tts.inference_runtime as inference_runtime_module
 from irodori_tts.inference_runtime import (
@@ -159,7 +162,6 @@ def test_encode_speaker_condition_returns_reusable_condition() -> None:
         )
     )
     runtime.model = RecordingSpeakerModel()
-    runtime._resolve_lora_adapter_path = lambda _path: None
     runtime._reference_cache_key = lambda _request, lora_adapter: "cache-key"
     runtime._load_reference_latent = lambda **_kwargs: (
         torch.zeros(1, 5, 6),
@@ -176,6 +178,70 @@ def test_encode_speaker_condition_returns_reusable_condition() -> None:
     assert runtime._reference_condition_cache == OrderedDict(
         (("unrelated-key", unrelated_cache_value),)
     )
+
+
+def test_encode_speaker_condition_uses_requested_peft_adapter_independent_of_order(
+    tmp_path: Path,
+) -> None:
+    from peft import LoraConfig, get_peft_model
+
+    class TinySpeakerModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.speaker_encoder = nn.Linear(4, 4, bias=False)
+            with torch.no_grad():
+                self.speaker_encoder.weight.copy_(torch.eye(4))
+
+        def encode_speaker_condition(self, **options: Any) -> tuple[torch.Tensor, torch.Tensor]:
+            """
+            テスト用の Speaker Encoder を参照潜在表現へ適用する。
+
+            Args:
+                **options (Any): ランタイムから渡される参照 latent、マスク、実行条件
+
+            Returns:
+                tuple[torch.Tensor, torch.Tensor]: 射影した話者状態とマスク
+            """
+
+            return self.speaker_encoder(options["ref_latent"]), options["ref_mask"]
+
+    adapter_path = tmp_path / "speaker"
+    adapted_model = get_peft_model(
+        TinySpeakerModel(),
+        LoraConfig(r=2, target_modules=["speaker_encoder"], init_lora_weights=False),
+    )
+    adapted_model.save_pretrained(adapter_path)
+
+    runtime = cast(Any, InferenceRuntime.__new__(InferenceRuntime))
+    runtime.key = SimpleNamespace(compile_model=False)
+    runtime.model = TinySpeakerModel()
+    runtime.model_cfg = SimpleNamespace(use_speaker_condition_resolved=True)
+    runtime.model_device = torch.device("cpu")
+    runtime._model_dtype = torch.float32
+    runtime._infer_lock = threading.Lock()
+    runtime._fixed_inference_modules = {}
+    runtime._lora_adapter_names = {}
+    runtime._reference_cache_key = lambda *_args, **_kwargs: None
+    runtime._load_reference_latent = lambda **_kwargs: (
+        torch.ones(1, 2, 4),
+        torch.ones(1, 2, dtype=torch.bool),
+    )
+    request = SamplingRequest(text="", ref_wav="reference.flac")
+    adapted_request = replace(request, lora_adapter=str(adapter_path))
+
+    # PEFT が実際に保存した差分を読み、固定された Speaker Encoder への適用を拒否する
+    runtime.set_fixed_inference_modules({"speaker_encoder": runtime.model.speaker_encoder})
+    with pytest.raises(ValueError, match="speaker_encoder"):
+        runtime.encode_speaker_condition(adapted_request)
+    runtime.set_fixed_inference_modules({})
+
+    adapted_first = runtime.encode_speaker_condition(adapted_request)
+    base = runtime.encode_speaker_condition(request)
+    adapted_again = runtime.encode_speaker_condition(adapted_request)
+
+    torch.testing.assert_close(base.state, torch.ones(1, 2, 4))
+    assert torch.equal(adapted_first.state, base.state) is False
+    torch.testing.assert_close(adapted_first.state, adapted_again.state, rtol=0, atol=0)
 
 
 def test_multiple_reference_waveforms_trim_each_clip_to_remaining_budget(
@@ -255,7 +321,6 @@ def test_no_ref_request_uses_inherited_speaker_condition_for_cfg(
         use_caption_condition=False,
         use_speaker_condition_resolved=True,
     )
-    runtime._resolve_lora_adapter_path = lambda _value: None
     runtime.count_input_tokens = lambda _text, _caption=None: InputTokenCounts(
         text_tokens=1, caption_tokens=0
     )

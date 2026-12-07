@@ -4,16 +4,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
+import pytest
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, models
 from transformers import PreTrainedTokenizerFast
 
+from irodori_tts.inference_runtime import InferenceRuntime, SamplingRequest
+from irodori_tts.limits import InputLimitExceededError
 from irodori_tts.reading_lora import (
     TAG_MIDDLE,
     TAG_PREFIX,
@@ -21,6 +27,7 @@ from irodori_tts.reading_lora import (
     InferenceLoRALinear,
     ReadingAccentLoRAAdapter,
     ReadingSpan,
+    TwoPassEncodedText,
     format_accent_moras,
     split_katakana_moras,
     strip_control_tags,
@@ -88,6 +95,11 @@ def _build_unigram_tokenizer() -> PretrainedTextTokenizer:
         ("送料", -10.0),
         ("無料", -10.0),
         (" ", -3.0),
+        ("雨", -5.0),
+        ("と", -5.0),
+        ("雪", -5.0),
+        ("ア", -5.0),
+        ("メ", -5.0),
     ]
     backend = Tokenizer(models.Unigram(vocab, unk_id=2))
     hf_tok = PreTrainedTokenizerFast(
@@ -199,6 +211,8 @@ class _DummyTextEncoder(nn.Module):
 def _build_dummy_model_and_adapter(
     tmp_path: Path,
     tokenizer: PretrainedTextTokenizer,
+    *,
+    metadata: dict[str, str] | None = None,
 ) -> tuple[SimpleNamespace, ReadingAccentLoRAAdapter]:
     """
     テスト用の最小モデルと LoRA アダプタファイルを組み立てて装着する。
@@ -206,6 +220,7 @@ def _build_dummy_model_and_adapter(
     Args:
         tmp_path (Path): 一時ファイル出力先ディレクトリ
         tokenizer (PretrainedTextTokenizer): テスト用トークナイザ
+        metadata (dict[str, str] | None): アダプタへ保存するメタデータ
 
     Returns:
         tuple[SimpleNamespace, ReadingAccentLoRAAdapter]: `(model, adapter)`
@@ -234,7 +249,7 @@ def _build_dummy_model_and_adapter(
     tensors["projector.2.lora_b"] = torch.randn(out_dim, rank) * 0.25
 
     adapter_path = tmp_path / "adapter.safetensors"
-    save_file(tensors, str(adapter_path))
+    save_file(tensors, str(adapter_path), metadata=metadata)
     adapter = ReadingAccentLoRAAdapter(
         model,  # type: ignore[arg-type]
         tokenizer,
@@ -242,6 +257,184 @@ def _build_dummy_model_and_adapter(
         alpha=4.0,
     )
     return model, adapter
+
+
+@pytest.mark.parametrize("text", ["「雨と雪」", "  「雨と雪」  ", "\t【雨と雪】", "[n]　雨と雪"])
+def test_synthesize_maps_reading_to_the_original_character(
+    text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokenizer = _build_unigram_tokenizer()
+    model, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+    runtime = cast(Any, InferenceRuntime.__new__(InferenceRuntime))
+    runtime.key = SimpleNamespace(
+        model_device="cpu", model_precision="fp32", codec_device="cpu", codec_precision="fp32"
+    )
+    runtime.model_cfg = SimpleNamespace(
+        use_caption_condition=False, use_speaker_condition_resolved=False
+    )
+    runtime.model = model
+    runtime.model_device = runtime.codec_device = torch.device("cpu")
+    runtime.watermarker = None
+    runtime.tokenizer = tokenizer
+    runtime.default_text_max_len = runtime.default_caption_max_len = 32
+    runtime._infer_lock = threading.Lock()
+    runtime._text_base_encoder_fn = runtime._text_lora_encoder_fn = None
+    runtime.reading_lora = adapter
+    original_encode = adapter.encode_two_pass_spliced
+    captured: list[tuple[str, TwoPassEncodedText]] = []
+
+    def capture_encoding(
+        plain_text: str, spans: tuple[ReadingSpan, ...], **kwargs: Any
+    ) -> TwoPassEncodedText:
+        """
+        実トークナイザで読みを適用した状態を記録し、音声生成前に停止する。
+
+        Args:
+            plain_text (str): ランタイムが正規化した本文
+            spans (tuple[ReadingSpan, ...]): 正規化後の読み指定
+            **kwargs (Any): LoRA へ渡す符号化条件
+
+        Raises:
+            RuntimeError: テキスト符号化の結果を記録した場合
+        """
+
+        captured.append((plain_text, original_encode(plain_text, spans, **kwargs)))
+        raise RuntimeError("text encoding recorded")
+
+    monkeypatch.setattr(adapter, "encode_two_pass_spliced", capture_encoding)
+    start = text.index("雨")
+    with pytest.raises(RuntimeError, match="text encoding recorded"):
+        runtime.synthesize(
+            SamplingRequest(
+                text=text, no_ref=True, reading_spans=(ReadingSpan(start, start + 1, ("ア", "メ")),)
+            )
+        )
+
+    [(normalized, encoded)] = captured
+    [span] = encoded.applied_spans
+    assert normalized[span.char_start : span.char_end] == "雨"
+    assert span.reading_moras == ("ア", "メ")
+
+
+@pytest.mark.parametrize("fingerprint_length", [None, 16, 64])
+def test_adapter_accepts_matching_or_legacy_split_fingerprint(
+    tmp_path: Path,
+    fingerprint_length: int | None,
+) -> None:
+    tokenizer = _build_unigram_tokenizer()
+    fingerprint = hashlib.sha256(Path(inspect.getfile(RareTokenSplitter)).read_bytes()).hexdigest()
+    if fingerprint_length is None:
+        _, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+        assert adapter.token_split_sha256 is None
+    else:
+        tokenizer.enable_rare_token_split(default_enabled=False)
+        recorded = fingerprint[:fingerprint_length]
+        _, adapter = _build_dummy_model_and_adapter(
+            tmp_path, tokenizer, metadata={"token_split_sha256": recorded}
+        )
+        assert adapter.token_split_sha256 == recorded
+
+
+def test_adapter_rejects_missing_or_mismatched_splitter(tmp_path: Path) -> None:
+    tokenizer = _build_unigram_tokenizer()
+    metadata = {"token_split_sha256": "0" * 16}
+    with pytest.raises(ValueError, match="requires a rare token splitter"):
+        _build_dummy_model_and_adapter(tmp_path, tokenizer, metadata=metadata)
+    tokenizer.enable_rare_token_split()
+    with pytest.raises(ValueError, match="token_split_sha256 mismatch"):
+        _build_dummy_model_and_adapter(tmp_path, tokenizer, metadata=metadata)
+
+
+@pytest.mark.parametrize("unknown_id", [0, 1])
+def test_adapter_rejects_missing_tag_resolved_as_unknown(tmp_path: Path, unknown_id: int) -> None:
+    reserved = ["<unk>", "<pad>"] if unknown_id == 0 else ["<pad>", "<unk>"]
+    vocab = [(token, 0.0) for token in (*reserved, "<s>", TAG_PREFIX, TAG_MIDDLE)]
+    hf_tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.Unigram(vocab, unk_id=unknown_id)),
+        pad_token="<pad>",
+        bos_token="<s>",
+        unk_token="<unk>",
+    )
+    assert hf_tokenizer.convert_tokens_to_ids(TAG_SUFFIX) == unknown_id
+    tokenizer = PretrainedTextTokenizer(hf_tokenizer)
+    with pytest.raises(ValueError, match="missing required reading control special tokens"):
+        _build_dummy_model_and_adapter(tmp_path, tokenizer)
+
+
+def test_partial_kanji_control_requires_context_when_snapped(tmp_path: Path) -> None:
+    """漢字を含むトークンを丸ごと取り込む場合、指定外の漢字を読みタグへ混入させない。"""
+
+    tokenizer = _build_unigram_tokenizer()
+    _, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+    text = "東京大学"
+    _, offsets = tokenizer.encode_with_offsets(text)
+    with pytest.raises(ValueError):
+        adapter.snap_spans_to_plain_tokens(text, [ReadingSpan(1, 2, ("キョ", "ウ"))], offsets)
+
+    whole_word = ReadingSpan(0, 4, ("ト", "ウ", "キョ", "ウ", "ダ", "イ", "ガ", "ク"))
+    snapped = adapter.snap_spans_to_plain_tokens(text, [whole_word], offsets)
+    assert snapped[0].reading_moras == whole_word.reading_moras
+
+
+def test_reading_tag_budget_is_checked_before_encoding(tmp_path: Path) -> None:
+    tokenizer = _build_unigram_tokenizer()
+    _, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+    text = "東京大学です"
+    span = ReadingSpan(0, 4, ("トウ", "キョ", "ダ", "イ", "ガ", "ク"))
+    plain_ids, offsets = tokenizer.encode_with_offsets(text)
+    snapped = adapter.snap_spans_to_plain_tokens(text, [span], offsets)
+    tagged = adapter._build_single_span_sequence(plain_ids, snapped[0], max_length=256)
+    assert tagged is not None
+    length = len(tagged[0])
+    assert length > len(plain_ids)
+
+    def fail_on_encode(_ids: torch.Tensor, _mask: torch.Tensor) -> torch.Tensor:
+        """入力上限を検査する前に符号化された場合に失敗する。"""
+
+        pytest.fail("The text encoder was called before checking the reading token budget.")
+
+    with pytest.raises(
+        InputLimitExceededError, match=f"reading_text_tokens={length}, limit={length - 1}"
+    ):
+        adapter.encode_two_pass_spliced(
+            text,
+            [span],
+            max_length=length - 1,
+            device="cpu",
+            encode_base_fn=fail_on_encode,
+        )
+    result = adapter.encode_two_pass_spliced(text, [span], max_length=length, device="cpu")
+    assert result.applied_spans == tuple(snapped)
+
+    with pytest.raises(InputLimitExceededError, match="reading_text_tokens"):
+        adapter.encode_two_pass_spliced(
+            text,
+            [span],
+            max_length=length,
+            pad_to_length=len(plain_ids),
+            device="cpu",
+            encode_base_fn=fail_on_encode,
+        )
+
+    # 各パス2行に収まっても、読みを全て差し込んだ出力が上限を超える場合を検査する
+    long_reading = ("ア", "メ") * 6
+    text = "東京大学です東京大学"
+    spans = [ReadingSpan(0, 4, long_reading), ReadingSpan(6, 10, long_reading)]
+    plain_ids, offsets = tokenizer.encode_with_offsets(text)
+    snapped = adapter.snap_spans_to_plain_tokens(text, spans, offsets)
+    rows = [
+        adapter._build_single_span_sequence(plain_ids, span, max_length=256) for span in snapped
+    ]
+    assert len(rows) == 2 and all(row is not None for row in rows)
+    row_limit = max(len(row[0]) for row in rows if row is not None)
+    with pytest.raises(InputLimitExceededError, match="reading_text_tokens"):
+        adapter.encode_two_pass_spliced(
+            text,
+            spans,
+            max_length=row_limit,
+            device="cpu",
+            encode_base_fn=fail_on_encode,
+        )
 
 
 def test_rare_token_splitter_splits_covid_and_small_business_with_exact_offsets() -> None:
@@ -280,6 +473,88 @@ def test_long_token_two_stage_policy() -> None:
     assert _is_disabled_piece("かもしれませんね", -11.6) is False
     assert _is_disabled_piece("business", -12.5) is False
     assert _is_disabled_piece("superrareword", -13.5) is True
+
+
+def test_rare_token_splitter_disables_cross_boundary_ward_and_keeps_yokkaichi() -> None:
+    """境界破壊トークン市南区を無効化して横浜市|南区を復元し、四日市などの保護対象を維持すること。"""
+
+    vocab = [
+        ("<pad>", 0.0),
+        ("<s>", 0.0),
+        ("<unk>", 0.0),
+        ("横浜市南区", -14.50),
+        ("横浜市", -12.26),
+        ("横浜", -10.80),
+        ("市南区", -13.87),
+        ("南区", -12.90),
+        ("四日市", -13.10),
+        ("四日", -12.50),
+        ("市", -9.02),
+        ("、", -4.0),
+    ]
+    backend = Tokenizer(models.Unigram(vocab, unk_id=2))
+    splitter = RareTokenSplitter(backend)
+
+    # 境界破壊トークン `市南区` は無効化され、`横浜市|南区` へ復元される
+    text_ward = "横浜市南区"
+    ids_ward, offs_ward = splitter.encode_with_offsets(text_ward)
+    assert [text_ward[s:e] for s, e in offs_ward] == ["横浜市", "南区"]
+    assert len(ids_ward) == 2
+
+    # 保護対象の `四日市` と高頻度市名 `横浜市` はそのまま残る
+    for keep_text in ("四日市", "横浜市"):
+        _, offs = splitter.encode_with_offsets(keep_text)
+        assert [keep_text[s:e] for s, e in offs] == [keep_text]
+
+
+def test_rare_token_splitter_generic_unigram_guards() -> None:
+    """汎用 Unigram での強制分割ピース欠落・先頭空白優先・正規化展開オフセットを安全に扱うこと。"""
+
+    from tokenizers import normalizers
+
+    # 1. 分割先ピースが語彙にない Unigram では <unk> へ落とさず元のトークンをそのまま保持する
+    vocab_missing_piece = [
+        ("<pad>", 0.0),
+        ("<s>", 0.0),
+        ("<unk>", 0.0),
+        ("送料無料", -12.0),
+        ("送料", -10.5),
+    ]
+    splitter_missing = RareTokenSplitter(Tokenizer(models.Unigram(vocab_missing_piece, unk_id=2)))
+    ids_missing, offs_missing = splitter_missing.encode_with_offsets("送料無料")
+    assert ids_missing == [3]
+    assert offs_missing == [(0, 4)]
+
+    # 2. 先頭 `▁` 付き強制分割語は先頭 `▁` 付きのピース ID を優先選択する
+    vocab_with_space = [
+        ("<pad>", 0.0),
+        ("<s>", 0.0),
+        ("<unk>", 0.0),
+        ("▁送料無料", -12.0),
+        ("▁送料", -10.0),
+        ("送料", -13.8),
+        ("無料", -9.5),
+    ]
+    splitter_space = RareTokenSplitter(Tokenizer(models.Unigram(vocab_with_space, unk_id=2)))
+    ids_space, offs_space = splitter_space.encode_with_offsets("▁送料無料")
+    assert ids_space == [4, 6]
+    assert offs_space == [(0, 3), (3, 5)]
+
+    # 3. 1文字が正規化で強制分割語へ展開される場合でも空オフセットを生まない
+    vocab_norm = [
+        ("<pad>", 0.0),
+        ("<s>", 0.0),
+        ("<unk>", 0.0),
+        ("送料無料", -12.0),
+        ("送料", -10.5),
+        ("無料", -9.5),
+    ]
+    backend_norm = Tokenizer(models.Unigram(vocab_norm, unk_id=2))
+    backend_norm.normalizer = normalizers.Replace("★", "送料無料")
+    splitter_norm = RareTokenSplitter(backend_norm)
+    ids_norm, offs_norm = splitter_norm.encode_with_offsets("★")
+    assert ids_norm == [4, 5]
+    assert offs_norm == [(0, 1), (0, 1)]
 
 
 def test_split_katakana_moras_and_format_accent() -> None:
@@ -481,6 +756,74 @@ def test_adjacent_spans_without_plain_gap_merge_into_single_cluster(tmp_path: Pa
     assert snapped[0].char_end == 6
     assert snapped[0].reading_moras == ("ショ", "ウ", "キ", "ボ", "ジ", "ギョ", "ウ", "シャ")
     assert snapped[0].hl is None
+
+
+def test_long_adjacent_level1_spans_stay_separate_across_token_boundaries(tmp_path: Path) -> None:
+    """合体後モーラ数が上限を超える隣接レベル1スパン群が1タグへ癒着せず分離されること。"""
+
+    tokenizer = _build_unigram_tokenizer()
+    _, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+
+    # 1. 北九州市 (7モーラ) + 八幡西区 (6モーラ) + 黒崎 (4モーラ) は合計上限超えで3スパン分離を維持する
+    text_addr = "北九州市八幡西区黒崎"
+    offsets_addr = [(-1, 0), (0, 4), (4, 8), (8, 10)]
+    snapped_addr = adapter.snap_spans_to_plain_tokens(
+        text_addr,
+        [
+            ReadingSpan(
+                char_start=0,
+                char_end=4,
+                reading_moras=("キ", "タ", "キュ", "ウ", "シュ", "ウ", "シ"),
+            ),
+            ReadingSpan(
+                char_start=4,
+                char_end=8,
+                reading_moras=("ヤ", "ハ", "タ", "ニ", "シ", "ク"),
+            ),
+            ReadingSpan(
+                char_start=8,
+                char_end=10,
+                reading_moras=("ク", "ロ", "サ", "キ"),
+            ),
+        ],
+        offsets_addr,
+    )
+    assert len(snapped_addr) == 3
+    assert [text_addr[sp.char_start : sp.char_end] for sp in snapped_addr] == [
+        "北九州市",
+        "八幡西区",
+        "黒崎",
+    ]
+    # 独立したレベル1スパン同士は長い連鎖を防ぐため別々のパス2クラスタへ分離される
+    assert len(adapter._group_contiguous_span_clusters(snapped_addr)) == 3
+
+    # 2. 左側のトークン境界はみ出し補完 (`札幌市` 5モーラ) を含めて上限を超える場合も合体しない
+    text_snap = "札幌市中央区北一条西"
+    offsets_snap = [(-1, 0), (0, 6), (6, 10)]
+    snapped_with_prefix = adapter.snap_spans_to_plain_tokens(
+        text_snap,
+        [
+            ReadingSpan(
+                char_start=3,
+                char_end=6,
+                reading_moras=("チュ", "ウ", "オ", "ウ", "ク"),
+            ),
+            ReadingSpan(
+                char_start=6,
+                char_end=10,
+                reading_moras=("キ", "タ", "イ", "チ", "ジョ", "ウ", "ニ", "シ"),
+            ),
+        ],
+        offsets_snap,
+        extra_text_to_moras=lambda extra, _full, _start: (
+            ["サ", "ッ", "ポ", "ロ", "シ"] if extra == "札幌市" else list(extra)
+        ),
+    )
+    assert len(snapped_with_prefix) == 2
+    assert [text_snap[sp.char_start : sp.char_end] for sp in snapped_with_prefix] == [
+        "札幌市中央区",
+        "北一条西",
+    ]
 
 
 def test_adjacent_token_spans_with_gap_or_mixed_level_stay_separate(tmp_path: Path) -> None:
@@ -924,16 +1267,14 @@ def test_coencode_contiguous_spans_and_max_length_split_guard(tmp_path: Path) ->
         (TAG_MIDDLE, -1.0),
         (TAG_SUFFIX, -1.0),
         ("東京の", -5.0),
-        ("新しい", -5.0),
+        ("古い", -5.0),
         ("図書館", -5.0),
         ("ト", -4.0),
         ("ウ", -4.0),
         ("キョ", -4.0),
         ("ノ", -4.0),
-        ("ア", -4.0),
-        ("タ", -4.0),
-        ("ラ", -4.0),
-        ("シ", -4.0),
+        ("フ", -4.0),
+        ("ル", -4.0),
         ("イ", -4.0),
         ("ショ", -4.0),
         ("カ", -4.0),
@@ -951,13 +1292,11 @@ def test_coencode_contiguous_spans_and_max_length_split_guard(tmp_path: Path) ->
     l1_sep_dir.mkdir(parents=True, exist_ok=True)
     _, adapter_l1 = _build_dummy_model_and_adapter(l1_sep_dir, tok_l1)
 
-    text_l1 = "東京の新しい図書館"
+    text_l1 = "東京の古い図書館"
     spans_l1 = [
         ReadingSpan(char_start=0, char_end=2, reading_moras=("ト", "ウ", "キョ", "ウ"), hl=None),
-        ReadingSpan(
-            char_start=3, char_end=6, reading_moras=("ア", "タ", "ラ", "シ", "イ"), hl=None
-        ),
-        ReadingSpan(char_start=6, char_end=9, reading_moras=("ト", "ショ", "カ", "ン"), hl=None),
+        ReadingSpan(char_start=3, char_end=5, reading_moras=("フ", "ル", "イ"), hl=None),
+        ReadingSpan(char_start=5, char_end=8, reading_moras=("ト", "ショ", "カ", "ン"), hl=None),
     ]
     captured_l1: list[list[str]] = []
 
@@ -978,7 +1317,7 @@ def test_coencode_contiguous_spans_and_max_length_split_guard(tmp_path: Path) ->
         encode_lora_fn=capture_l1,
         device="cpu",
     )
-    # 「新しい」と「図書館」は元文字上で隙間ゼロ L1+L1 のためスナップ時に 1 スパンへ統合され、
-    # 「東京の」(助詞スナップ後) と「新しい図書館」は別文節 L1 同士のため 2 行へ独立分離されること
+    # 「古い」と「図書館」(合計7モーラ) は元文字上で隙間ゼロの短い L1+L1 のためスナップ時に 1 スパンへ統合され、
+    # 「東京の」(助詞スナップ後) と「古い図書館」は別文節 L1 同士のため 2 行へ独立分離されること
     assert len(res_l1.applied_spans) == 2
     assert len(captured_l1) == 2
