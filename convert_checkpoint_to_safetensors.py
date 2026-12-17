@@ -2,13 +2,16 @@
 """Export a training checkpoint, or a LoRA adapter merged into its base model, as the
 safetensors file that inference loads (see ``irodori_tts/checkpoint.py`` for the format).
 
-The tokenizer is written to a ``tokenizer/`` directory beside the output.
+The tokenizer is written to a ``tokenizer/`` directory beside the output. Both are written
+to a temporary directory first and published together (see
+:class:`irodori_tts.checkpoint_export.CheckpointPublisher`).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -26,6 +29,7 @@ from irodori_tts.checkpoint import (
     normalize_checkpoint_path,
     read_v5_model_config,
 )
+from irodori_tts.checkpoint_export import CheckpointPublisher
 from irodori_tts.config import ModelConfig
 from irodori_tts.lora import (
     LORA_ADAPTER_STATE_NAMES,
@@ -310,10 +314,9 @@ def _download_text_encoder_config(model_cfg: ModelConfig) -> dict[str, Any]:
 
 
 def _export_tokenizer(
-    model_cfg: ModelConfig, output_path: Path, *, source_checkpoint: Path | None = None
+    model_cfg: ModelConfig, tokenizer_dir: Path, *, source_checkpoint: Path | None = None
 ) -> Path:
-    """Save the model's tokenizer, control tokens included, beside ``output_path``."""
-    tokenizer_dir = output_path.parent / "tokenizer"
+    """Save the model's tokenizer, control tokens included, to ``tokenizer_dir``."""
     tokenizer_source = model_cfg.text_tokenizer_repo
     tokenizer_revision = model_cfg.text_encoder_revision
     if source_checkpoint is not None:
@@ -397,10 +400,23 @@ def main() -> None:
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_file(source.state, str(output_path), metadata=metadata)
-    tokenizer_dir = _export_tokenizer(
-        source.model_cfg, output_path, source_checkpoint=source.tokenizer_checkpoint
-    )
+    # Publish both files together so a failed export cannot leave a mismatched tokenizer.
+    with tempfile.TemporaryDirectory(dir=output_path.parent, prefix=".export-") as temporary:
+        temporary_directory = Path(temporary)
+        staged_checkpoint = temporary_directory / output_path.name
+        save_file(source.state, str(staged_checkpoint), metadata=metadata)
+        staged_tokenizer = _export_tokenizer(
+            source.model_cfg,
+            temporary_directory / "tokenizer",
+            source_checkpoint=source.tokenizer_checkpoint,
+        )
+        tokenizer_dir = CheckpointPublisher.publish(
+            staged_checkpoint=staged_checkpoint,
+            output_checkpoint=output_path,
+            staged_tokenizer=staged_tokenizer,
+            temporary_directory=temporary_directory,
+            force=bool(args.force),
+        )
 
     total_params = sum(int(t.numel()) for t in source.state.values())
     total_bytes = sum(int(t.numel()) * int(t.element_size()) for t in source.state.values())
