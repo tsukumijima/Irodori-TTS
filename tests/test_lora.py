@@ -448,7 +448,7 @@ class LoraMergeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.merge("adapter", f"{name}.pt")
         save_v41_checkpoint(self.root / "v41.safetensors")
-        with self.assertRaisesRegex(ValueError, "Unsupported model config: expected a v5"):
+        with self.assertRaisesRegex(ValueError, "a v4.1 checkpoint and a v5 model config"):
             self.merge("adapter", "v41.safetensors")
 
     def test_training_refuses_a_base_its_adapter_could_not_be_merged_into(self):

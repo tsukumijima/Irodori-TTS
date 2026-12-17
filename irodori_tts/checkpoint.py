@@ -12,6 +12,10 @@ This module reads both (:func:`load_checkpoint`), builds the model for inference
 (:func:`build_model`), finds the tokenizer (:func:`load_tokenizer`) and checks that a
 checkpoint fits a configured model. Starting a training run from the weights of a checkpoint
 is in :mod:`irodori_tts.initialization`.
+
+Both formats hold a v5 model or a v4.1 model; :func:`read_model_config` tells them apart by
+the keys of the model config. A v4.1 exported checkpoint stores the inference settings of
+the v4.1 format (:data:`V4_INFERENCE_CONFIG_KEYS`).
 """
 
 from __future__ import annotations
@@ -29,10 +33,13 @@ from safetensors import safe_open
 from safetensors.torch import load_file as load_safetensors_file
 
 from .config import (
+    AnyModelConfig,
     ModelConfig,
     SamplingConfig,
     TrainConfig,
+    V4ModelConfig,
     check_config_value_types,
+    is_v4_model_config_keys,
     merge_dataclass_overrides,
 )
 from .lora import checkpoint_state_uses_lora
@@ -51,8 +58,20 @@ INFERENCE_INT_KEYS = ("max_text_len", "max_voice_len", "max_style_len")
 INFERENCE_FLOAT_KEYS = ("ref_max_seconds",)
 INFERENCE_CONFIG_KEYS = (*INFERENCE_INT_KEYS, *INFERENCE_FLOAT_KEYS, "sampling")
 
+# v4 exports only these inference settings. The reader also accepts training-only
+# fields from the original file header.
+V4_INFERENCE_INT_KEYS = ("max_text_len", "max_caption_len")
+V4_INFERENCE_CONFIG_KEYS = (
+    *V4_INFERENCE_INT_KEYS,
+    "fixed_target_latent_steps",
+    *INFERENCE_FLOAT_KEYS,
+)
+
 # Reference length cap, in seconds, for checkpoints trained without one.
 DEFAULT_MAX_REF_SECONDS = 30.0
+
+# v4 exports omit the 30-second training window (25 latent frames per second)
+V4_MAX_CLIP_FRAMES = 750
 
 
 class LoadedCheckpoint(NamedTuple):
@@ -118,9 +137,9 @@ def load_training_checkpoint(path: str | Path, *, mmap: bool = False) -> LoadedC
             f"This .pt file holds LoRA weights; pass the adapter directory instead: {path}"
         )
     with naming_checkpoint(path):
-        read_v5_model_config(model_config)
+        model_cfg = read_model_config(model_config)
         if train_config is not None:
-            read_inference_config(train_config)
+            read_inference_config(train_config, v4=isinstance(model_cfg, V4ModelConfig))
     return LoadedCheckpoint(state, model_config, train_config, text_encoder_config)
 
 
@@ -165,14 +184,17 @@ def _positive_finite(value: object) -> float | None:
 
 def split_export_config(flat_config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Split the config header of an exported checkpoint into the model config and the
-    inference settings as stored (see :func:`read_inference_config`)."""
-    model_config = {k: v for k, v in flat_config.items() if k not in INFERENCE_CONFIG_KEYS}
-    inference_config = {k: v for k, v in flat_config.items() if k in INFERENCE_CONFIG_KEYS}
+    inference settings as stored (see :func:`read_inference_config`). The inference keys of
+    both formats (:data:`INFERENCE_CONFIG_KEYS`, :data:`V4_INFERENCE_CONFIG_KEYS`) are no
+    model config field of either format."""
+    inference_keys = {*INFERENCE_CONFIG_KEYS, *V4_INFERENCE_CONFIG_KEYS}
+    model_config = {k: v for k, v in flat_config.items() if k not in inference_keys}
+    inference_config = {k: v for k, v in flat_config.items() if k in inference_keys}
     return model_config, inference_config
 
 
 def read_inference_config(
-    config: dict[str, Any], *, section: str = "train_config"
+    config: dict[str, Any], *, section: str = "train_config", v4: bool = False
 ) -> dict[str, Any]:
     """The :data:`INFERENCE_CONFIG_KEYS` that ``config`` holds, validated. ``config`` is the
     training config of a training checkpoint or the inference settings of an exported one;
@@ -180,23 +202,29 @@ def read_inference_config(
 
     Values are checked like those of a YAML config: the limits by their ``TrainConfig``
     field types, ``sampling`` as a ``SamplingConfig``. ``ref_max_seconds`` must be finite;
-    a value ``<= 0`` means "trained without a cap" and is left out.
+    v4 stores a non-positive value to disable the cap, while v5 omits it.
+
+    With ``v4`` the keys are those of a v4.1 model (:data:`V4_INFERENCE_INT_KEYS` and
+    ``ref_max_seconds``); a v4.1 training config stores no ``sampling`` section that
+    inference reads.
     """
-    limits = {
-        key: config[key] for key in (*INFERENCE_INT_KEYS, *INFERENCE_FLOAT_KEYS) if key in config
-    }
+    int_keys = V4_INFERENCE_INT_KEYS if v4 else INFERENCE_INT_KEYS
+    limits = {key: config[key] for key in (*int_keys, *INFERENCE_FLOAT_KEYS) if key in config}
+    if v4:
+        # Older training checkpoints use null for unspecified limits
+        limits = {key: value for key, value in limits.items() if value is not None}
     check_config_value_types(TrainConfig, limits, section)
-    inference_config: dict[str, Any] = {
-        key: int(limits[key]) for key in INFERENCE_INT_KEYS if key in limits
-    }
+    inference_config: dict[str, Any] = {key: int(limits[key]) for key in int_keys if key in limits}
     for key in INFERENCE_FLOAT_KEYS:
         if key not in limits:
             continue
         number = float(limits[key])
         if not math.isfinite(number):
             raise ValueError(f"Config key '{section}.{key}' must be finite, got {number!r}.")
-        if number > 0.0:
+        if v4 or number > 0.0:
             inference_config[key] = number
+    if v4:
+        return inference_config
     if "sampling" in config:
         sampling = config["sampling"]
         if not isinstance(sampling, dict):
@@ -252,9 +280,11 @@ def load_exported_checkpoint(path: str | Path) -> LoadedCheckpoint:
         state, _ = unflatten_quantized_state_dict(state, metadata=metadata)
     model_config, stored_inference_config = split_export_config(flat_config)
     with naming_checkpoint(path):
-        read_v5_model_config(model_config, section=SAFETENSORS_CONFIG_KEY)
+        model_cfg = read_model_config(model_config, section=SAFETENSORS_CONFIG_KEY)
         inference_config = read_inference_config(
-            stored_inference_config, section=SAFETENSORS_CONFIG_KEY
+            stored_inference_config,
+            section=SAFETENSORS_CONFIG_KEY,
+            v4=isinstance(model_cfg, V4ModelConfig),
         )
     return LoadedCheckpoint(state, model_config, inference_config or None, text_encoder_config)
 
@@ -272,7 +302,7 @@ def build_model(checkpoint: LoadedCheckpoint) -> TextToLatentRFDiT:
     (their dtype is kept). The text backbone is built from the stored config alone, since
     the checkpoint holds its weights."""
     model = TextToLatentRFDiT(
-        read_v5_model_config(checkpoint.model_config),
+        read_model_config(checkpoint.model_config),
         pretrained_backbone_config=checkpoint.text_encoder_config,
         load_pretrained_backbone_weights=False,
     )
@@ -284,11 +314,15 @@ def build_model(checkpoint: LoadedCheckpoint) -> TextToLatentRFDiT:
 
 
 def build_export_config(
-    model_cfg: ModelConfig, train_config: dict[str, Any] | None
+    model_cfg: AnyModelConfig, train_config: dict[str, Any] | None
 ) -> dict[str, Any]:
     """The flat config an exported checkpoint stores: every model config field, followed by
-    the inference settings of the training config (:func:`read_inference_config`)."""
-    return {**asdict(model_cfg), **read_inference_config(train_config or {})}
+    the inference settings of the training config (:func:`read_inference_config`). A v4.1
+    model is written in the v4.1 format."""
+    return {
+        **asdict(model_cfg),
+        **read_inference_config(train_config or {}, v4=isinstance(model_cfg, V4ModelConfig)),
+    }
 
 
 def build_export_metadata(
@@ -313,6 +347,8 @@ class InferenceDefaults:
     max_text_len: int
     max_voice_len: int
     max_style_len: int
+    # v4 has a single caption limit
+    max_caption_len: int
     # Longest speaker reference, in seconds.
     max_ref_seconds: float
     # Clip geometry, in frames: the longest history a continuation is conditioned on, the
@@ -322,18 +358,42 @@ class InferenceDefaults:
     min_frames: int
 
     @classmethod
-    def from_train_config(cls, train_config: dict[str, Any] | None) -> InferenceDefaults:
+    def from_train_config(
+        cls, train_config: dict[str, Any] | None, *, v4: bool = False
+    ) -> InferenceDefaults:
         """Read them from the ``train_config`` of a :class:`LoadedCheckpoint`; whatever it
-        does not hold falls back to the training default."""
+        does not hold falls back to the training default.
+
+        A v4.1 model generates without preceding audio, at most :data:`V4_MAX_CLIP_FRAMES`
+        frames in one pass."""
         config = train_config or {}
         max_text_len = config.get("max_text_len")
         if not (isinstance(max_text_len, int) and max_text_len > 0):
             max_text_len = TrainConfig.max_text_len
+        if v4:
+            max_caption_len = config.get("max_caption_len")
+            if not (isinstance(max_caption_len, int) and max_caption_len > 0):
+                max_caption_len = TrainConfig.max_caption_len
+            # An explicit zero disables the v4 cap. Only an absent limit uses the default.
+            max_ref_seconds = config.get("ref_max_seconds")
+            return cls(
+                max_text_len=int(max_text_len),
+                max_voice_len=TrainConfig.max_voice_len,
+                max_style_len=TrainConfig.max_style_len,
+                max_caption_len=int(max_caption_len),
+                max_ref_seconds=DEFAULT_MAX_REF_SECONDS
+                if max_ref_seconds is None
+                else float(max_ref_seconds),
+                max_prefix_frames=SamplingConfig.min_frames,
+                max_clip_frames=V4_MAX_CLIP_FRAMES,
+                min_frames=SamplingConfig.min_frames,
+            )
         sampling = config.get("sampling") or {}
         return cls(
             max_text_len=int(max_text_len),
             max_voice_len=config.get("max_voice_len", TrainConfig.max_voice_len),
             max_style_len=config.get("max_style_len", TrainConfig.max_style_len),
+            max_caption_len=TrainConfig.max_caption_len,
             max_ref_seconds=_positive_finite(config.get("ref_max_seconds"))
             or DEFAULT_MAX_REF_SECONDS,
             max_prefix_frames=sampling.get("max_prefix_frames", SamplingConfig.max_prefix_frames),
@@ -379,7 +439,7 @@ def find_bundled_tokenizer(checkpoint_path: str | Path, *, search_parent_dir: bo
 
 
 def build_tokenizer(
-    model_cfg: ModelConfig, *, tokenizer_dir: Path | None = None, local_files_only: bool = False
+    model_cfg: AnyModelConfig, *, tokenizer_dir: Path | None = None, local_files_only: bool = False
 ) -> PretrainedTextTokenizer:
     """The tokenizer of a model, with the model's control tokens registered.
 
@@ -408,7 +468,9 @@ def build_tokenizer(
     return tokenizer
 
 
-def load_tokenizer(checkpoint_path: str | Path, model_cfg: ModelConfig) -> PretrainedTextTokenizer:
+def load_tokenizer(
+    checkpoint_path: str | Path, model_cfg: AnyModelConfig
+) -> PretrainedTextTokenizer:
     """The tokenizer of a checkpoint for inference: the bundled one, else the one of the
     model's tokenizer repository."""
     return build_tokenizer(
@@ -497,13 +559,42 @@ MODEL_COMPATIBILITY_FIELDS = (
 )
 DURATION_COMPATIBILITY_FIELDS = ("duration_hidden_dim", "duration_layers")
 
+# Fields that determine how the v4 weights are interpreted
+V4_MODEL_COMPATIBILITY_FIELDS = (
+    "latent_dim",
+    "model_dim",
+    "num_layers",
+    "num_heads",
+    "mlp_ratio",
+    "text_dim",
+    "adaln_rank",
+    "timestep_embed_dim",
+    "text_vocab_size",
+    "text_tokenizer_repo",
+    "text_encoder_revision",
+    "text_add_bos",
+    "pretrained_projector_hidden_ratio",
+    "pretrained_projector_dropout",
+    "speaker_dim",
+    "speaker_layers",
+    "speaker_heads",
+    "speaker_mlp_ratio_resolved",
+    "speaker_patch_size",
+    "caption_dim_resolved",
+)
+
 _V5_FIELDS = {f.name for f in fields(ModelConfig)}
 
 
 def check_model_config_compatibility(
-    checkpoint_path, checkpoint_cfg: ModelConfig, current_model_cfg: ModelConfig
+    checkpoint_path, checkpoint_cfg: AnyModelConfig, current_model_cfg: AnyModelConfig
 ) -> None:
-    """Raise unless the checkpoint's weights fit and mean the same in the configured model."""
+    """Raise unless the checkpoint's weights fit and mean the same in the configured model.
+
+    A v5 checkpoint fits only a v5 model and a v4.1 checkpoint only a v4.1 model."""
+    if isinstance(checkpoint_cfg, V4ModelConfig) or isinstance(current_model_cfg, V4ModelConfig):
+        _check_v4_model_config_compatibility(checkpoint_path, checkpoint_cfg, current_model_cfg)
+        return
     names = list(MODEL_COMPATIBILITY_FIELDS)
     if checkpoint_cfg.use_duration_predictor and current_model_cfg.use_duration_predictor:
         names.extend(DURATION_COMPATIBILITY_FIELDS)
@@ -513,6 +604,41 @@ def check_model_config_compatibility(
         if name == "text_special_tokens":
             checkpoint_value = checkpoint_cfg.text_special_tokens_resolved
             current_value = current_model_cfg.text_special_tokens_resolved
+        if checkpoint_value != current_value:
+            raise ValueError(
+                f"Checkpoint/config mismatch for '{name}': checkpoint={checkpoint_value} "
+                f"current={current_value} ({checkpoint_path})"
+            )
+
+
+def _check_v4_model_config_compatibility(
+    checkpoint_path, checkpoint_cfg: AnyModelConfig, current_model_cfg: AnyModelConfig
+) -> None:
+    """
+    v4.1 のチェックポイントの重みが、構成したモデルにそのまま収まるかを検証する。
+
+    Args:
+        checkpoint_path: エラーメッセージに含めるチェックポイントのパス
+        checkpoint_cfg (AnyModelConfig): チェックポイントのモデル構成
+        current_model_cfg (AnyModelConfig): 構成したモデルの構成
+
+    Raises:
+        ValueError: v5 と v4.1 が混在するか、重みを決めるフィールドが一致しない場合
+    """
+
+    if not (
+        isinstance(checkpoint_cfg, V4ModelConfig) and isinstance(current_model_cfg, V4ModelConfig)
+    ):
+        raise ValueError(
+            "Checkpoint/config mismatch: a v4.1 checkpoint and a v5 model config (or the "
+            f"reverse) cannot be combined ({checkpoint_path})"
+        )
+    names = list(V4_MODEL_COMPATIBILITY_FIELDS)
+    if checkpoint_cfg.use_duration_predictor and current_model_cfg.use_duration_predictor:
+        names.extend(DURATION_COMPATIBILITY_FIELDS)
+    for name in names:
+        checkpoint_value = getattr(checkpoint_cfg, name)
+        current_value = getattr(current_model_cfg, name)
         if checkpoint_value != current_value:
             raise ValueError(
                 f"Checkpoint/config mismatch for '{name}': checkpoint={checkpoint_value} "
@@ -545,3 +671,18 @@ def read_v5_model_config(raw: dict[str, Any], *, section: str = "model_config") 
         raise unsupported_model_config_error("a v5 checkpoint", non_v5_keys_note(raw))
     check_config_value_types(ModelConfig, raw, section)
     return ModelConfig(**raw)
+
+
+def read_model_config(raw: dict[str, Any], *, section: str = "model_config") -> AnyModelConfig:
+    """Parse the model config of a v5 or a v4.1 checkpoint, told apart by their key sets
+    (:func:`~irodori_tts.config.is_v4_model_config_keys`); value types are checked like those
+    of a YAML config. ``section`` is the name the config has in error messages."""
+    if is_v4_model_config_keys(frozenset(raw)):
+        check_config_value_types(V4ModelConfig, raw, section)
+        return V4ModelConfig(**raw)
+    if not is_v5_model_config(raw):
+        raise unsupported_model_config_error(
+            "a v5 or v4.1 checkpoint",
+            f"{non_v5_keys_note(raw)}; missing key of a v5 model config: prefix_dim",
+        )
+    return read_v5_model_config(raw, section=section)

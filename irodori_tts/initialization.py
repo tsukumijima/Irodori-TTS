@@ -4,6 +4,9 @@ v4.1 weights into a v5 model (:func:`initialize`).
 v4.1 weights have their own model config format and tensor names;
 :func:`read_v41_model_config` describes them as the v5 model they can initialize, and
 :func:`initialize` renames the tensors and reports what was copied, created and discarded.
+
+A v4.1 model (built from a :class:`~irodori_tts.config.V4ModelConfig`) starts from v4.1
+weights under their own names instead (:func:`initialize_v4`).
 """
 
 from __future__ import annotations
@@ -23,11 +26,12 @@ from .checkpoint import (
     naming_checkpoint,
     non_v5_keys_note,
     read_export_header,
+    read_model_config,
     read_v5_model_config,
     split_export_config,
     unsupported_model_config_error,
 )
-from .config import ModelConfig, check_config_value_types
+from .config import ModelConfig, V4ModelConfig, check_config_value_types
 from .quantization import parse_quantization_metadata
 
 
@@ -221,6 +225,56 @@ def initialize_control_token_rows(
     }
 
 
+def initialize_v4(model, payload, *, reset_duration: bool) -> dict[str, Any]:
+    """
+    v4 系の重みを同名の層に読み込み、コピー・初期化・破棄した重みの記録を返す。
+
+    Duration Predictor の重みがない場合や `reset_duration` を指定した場合は、
+    モデルの初期値をそのまま使う。
+    モデルに Duration Predictor がない場合は、対応する重みを破棄する。
+
+    Args:
+        model: v4.1 の構成で作ったモデル
+        payload: `model` (重み) と `model_config` (v4.1 の構成) を持つ辞書
+        reset_duration (bool): 重みの側の Duration Predictor を使わずに新しく作るなら True
+
+    Returns:
+        dict: `copied`・`fresh`・`discarded`・`expanded` の各リスト
+
+    Raises:
+        ValueError: 重みが v4.1 の形式でない場合、または名前や形が一致しない場合
+        RuntimeError: 記録と実際の読み込み結果が食い違う場合
+    """
+
+    source = payload["model"]
+    source_cfg = read_model_config(payload["model_config"])
+    if not isinstance(source_cfg, V4ModelConfig):
+        raise ValueError(
+            "A v4.1 model starts from v4.1 weights only; v5 weights cannot initialize it."
+        )
+    target = model.state_dict()
+    converted, copied, fresh, discarded = {}, [], [], []
+    for key, tensor in target.items():
+        is_duration = key.startswith("duration_predictor.")
+        if is_duration and (reset_duration or not source_cfg.use_duration_predictor):
+            fresh.append(key)
+            continue
+        if key not in source:
+            raise ValueError(f"Unexpected missing initialization weight: {key}")
+        if source[key].shape != tensor.shape:
+            raise ValueError(f"Initialization shape mismatch: {key}")
+        converted[key] = source[key]
+        copied.append((key, key))
+    for key in source.keys() - converted.keys():
+        if not key.startswith("duration_predictor."):
+            raise ValueError(f"Unexpected unused initialization weight: {key}")
+        discarded.append(key)
+    result = model.load_state_dict(converted, strict=False)
+    if set(result.missing_keys) != set(fresh) or result.unexpected_keys:
+        raise RuntimeError("Migration audit differs from actual load")
+    return {"copied": copied, "fresh": fresh, "discarded": discarded, "expanded": []}
+
+
 def initialize(model, payload, *, reset_duration=True, new_row_sources=None):
     """Load ``payload`` into ``model``; returns the audit of copied/fresh/discarded keys.
 
@@ -232,7 +286,11 @@ def initialize(model, payload, *, reset_duration=True, new_row_sources=None):
     new_row_sources: for each text control token of the model (in config order), the
     vocabulary ids whose copied embedding rows are averaged to initialize it, or None
     for the mean of all copied rows. Only rows appended by this call are initialized.
+
+    A v4.1 model is initialized by :func:`initialize_v4`.
     """
+    if isinstance(model.cfg, V4ModelConfig):
+        return initialize_v4(model, payload, reset_duration=reset_duration)
     source = payload["model"]
     source_cfg, from_v41 = read_source_model_config(payload["model_config"])
     if from_v41:

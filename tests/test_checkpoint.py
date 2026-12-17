@@ -62,7 +62,8 @@ class CheckpointFormatTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(ValueError) as raised:
                 entry_point()
             self.assertIn(
-                "Unsupported model config: expected a v5 checkpoint", str(raised.exception)
+                "Unsupported model config: expected a v5 or v4.1 checkpoint",
+                str(raised.exception),
             )
             self.assertIn("unknown_field", str(raised.exception))
             self.assertNotIn("release", str(raised.exception))

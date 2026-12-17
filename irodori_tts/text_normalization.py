@@ -1,6 +1,8 @@
 """Normalization of reading text before tokenization.
 
-Use :func:`normalize_text_with_char_spans` to track reading annotations across edits.
+:func:`normalize_text` applies the v5 rules; :func:`normalize_v4_text` applies the rules a
+v4.1 model was trained with. :func:`normalize_text_with_char_spans` applies either and maps
+character spans of the original text onto the normalized text.
 """
 
 from __future__ import annotations
@@ -31,6 +33,27 @@ REGEX_REPLACE_MAP = {
     re.compile(r"[\u02d7\u2010-\u2012\u2043\u2212]"): "-",
     re.compile(r"[\u2015\u2e3a\u2e3b]"): "—",
     re.compile(r"[\u23af\u23e4\u2500\u2501]"): "",
+    re.compile(r"[\uff5e\u301C]"): "ー",
+    re.compile(r"…{3,}"): "……",
+}
+
+# v4 discards tabs, full-width spaces, semicolons, dashes and box-drawing lines.
+V4_SIMPLE_REPLACE_MAP: dict[str, str] = {
+    "\t": "",
+    "[n]": "",
+    r"\[n\]": "",
+    "　": "",
+    "？": "?",
+    "！": "!",
+    "♥": "♡",
+    "●": "○",
+    "◯": "○",
+    "〇": "○",
+}
+
+V4_REGEX_REPLACE_MAP = {
+    re.compile(r"[;▼♀♂《》≪≫①②③④⑤⑥]"): "",
+    re.compile(r"[\u02d7\u2010-\u2015\u2043\u2212\u23af\u23e4\u2500\u2501\u2e3a\u2e3b]"): "",
     re.compile(r"[\uff5e\u301C]"): "ー",
     re.compile(r"…{3,}"): "……",
 }
@@ -101,6 +124,27 @@ def normalize_text(text: str, *, preserve_tags: bool = False) -> str:
         simple_replace_map=SIMPLE_REPLACE_MAP,
         regex_replace_map=REGEX_REPLACE_MAP,
         preserve_tags=preserve_tags,
+    )
+
+
+def normalize_v4_text(text: str) -> str:
+    """
+    v4 系の学習時と同じ規則で本文を正規化する。
+    語彙に注釈タグの制御トークンがないため、タグも含めて本文全体を正規化する。
+
+    Args:
+        text (str): 正規化前の本文
+
+    Returns:
+        str: 正規化した本文
+    """
+
+    return _normalize_text(
+        text,
+        None,
+        simple_replace_map=V4_SIMPLE_REPLACE_MAP,
+        regex_replace_map=V4_REGEX_REPLACE_MAP,
+        preserve_tags=False,
     )
 
 
@@ -229,6 +273,8 @@ def _normalize_text(
 def normalize_text_with_char_spans(
     text: str,
     char_spans: Sequence[tuple[int, int]],
+    *,
+    v4: bool,
 ) -> tuple[str, list[tuple[int, int] | None]]:
     """
     読みを指定した範囲を、推論時と同じ規則で正規化した本文の文字位置に変換する。
@@ -237,6 +283,7 @@ def normalize_text_with_char_spans(
     Args:
         text (str): 正規化前の本文
         char_spans (Sequence[tuple[int, int]]): 原文上の半開区間 `(start, end)` の列
+        v4 (bool): v4.1 のモデルの正規化を使うなら True、v5 のモデルの正規化を使うなら False
 
     Returns:
         tuple[str, list[tuple[int, int] | None]]: 正規化した本文と変換後の各範囲
@@ -253,9 +300,9 @@ def normalize_text_with_char_spans(
     untrimmed_text = _normalize_text(
         text,
         source_boundaries,
-        simple_replace_map=SIMPLE_REPLACE_MAP,
-        regex_replace_map=REGEX_REPLACE_MAP,
-        preserve_tags=True,
+        simple_replace_map=V4_SIMPLE_REPLACE_MAP if v4 else SIMPLE_REPLACE_MAP,
+        regex_replace_map=V4_REGEX_REPLACE_MAP if v4 else REGEX_REPLACE_MAP,
+        preserve_tags=not v4,
     )
     normalized_text = untrimmed_text.strip()
     left_trim = len(untrimmed_text) - len(untrimmed_text.lstrip())

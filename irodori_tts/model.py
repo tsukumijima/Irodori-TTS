@@ -4,6 +4,11 @@ audio that precedes the target, with an optional Duration Predictor.
 
 Latents are sequences of frames, (B, S, latent_dim), ``codec.FRAMES_PER_SECOND`` frames per
 second. Flow time runs from 1 (noise) to 0 (data).
+
+The same classes also build a v4.1 model from a :class:`~irodori_tts.config.V4ModelConfig`:
+one caption condition (held in the ``voice`` slot of the conditions), no style caption, no
+preceding audio and the v4.1 Duration Predictor, with the parameter names and registration
+order of the v4.1 weights.
 """
 
 from __future__ import annotations
@@ -19,8 +24,8 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from .conditions import CONDITION_NAMES, Conditions
-from .config import ModelConfig
-from .duration_predictor import DurationPredictor
+from .config import AnyModelConfig, V4ModelConfig
+from .duration_predictor import DurationPredictor, V4DurationPredictor
 from .duration_units import scope_token_pairs
 from .encoders import LatentEncoder, PretrainedConditionProjector, PretrainedTextBackbone
 from .layers import (
@@ -30,7 +35,10 @@ from .layers import (
     get_timestep_embedding,
     half_rotary,
     masked_mean,
+    patch_complete_sequence_with_mask,
     patch_sequence_with_mask,
+    precompute_freqs_cis,
+    v4_half_rotary,
 )
 from .speaker_inversion import SpeakerInversionEmbedding
 
@@ -46,9 +54,12 @@ class JointAttention(nn.Module):
 
     Target frames and preceding-audio patches share one position axis in frames (rotary,
     on half of the heads); the other contexts carry no position.
+
+    A v4.1 model attends to the text, speaker and caption contexts only; its caption
+    projections are named ``wk_caption`` / ``wv_caption`` and read the ``voice`` slot.
     """
 
-    def __init__(self, cfg: ModelConfig):
+    def __init__(self, cfg: AnyModelConfig):
         super().__init__()
         dim, heads = cfg.model_dim, cfg.num_heads
         if dim % heads != 0:
@@ -66,11 +77,19 @@ class JointAttention(nn.Module):
         self.wv_text = nn.Linear(cfg.text_dim, dim, bias=False)
         self.wk_speaker = nn.Linear(cfg.speaker_dim, dim, bias=False)
         self.wv_speaker = nn.Linear(cfg.speaker_dim, dim, bias=False)
+        # v4 projects a single caption and has no continuation keys or values
+        self.is_v4 = isinstance(cfg, V4ModelConfig)
+        if isinstance(cfg, V4ModelConfig):
+            # Optimizer state follows registration order, including the position of the gate
+            self.wk_caption = nn.Linear(cfg.caption_dim_resolved, dim, bias=False)
+            self.wv_caption = nn.Linear(cfg.caption_dim_resolved, dim, bias=False)
         self.gate = nn.Linear(dim, dim, bias=False)
         self.wo = nn.Linear(dim, dim, bias=False)
 
         self.q_norm = RMSNorm((self.heads, self.head_dim), eps=cfg.norm_eps)
         self.k_norm = RMSNorm((self.heads, self.head_dim), eps=cfg.norm_eps)
+        if isinstance(cfg, V4ModelConfig):
+            return
 
         self.wk_voice = nn.Linear(cfg.caption_dim, dim, bias=False)
         self.wv_voice = nn.Linear(cfg.caption_dim, dim, bias=False)
@@ -85,8 +104,21 @@ class JointAttention(nn.Module):
         style, preceding audio). Samplers rely on entries 2 and 3 being the speaker's.
 
         They depend on the condition states only, not on the masks or the noisy latents,
-        so a sampler can compute them once and reuse them at every step."""
+        so a sampler can compute them once and reuse them at every step.
+
+        A v4.1 model returns (text, speaker, caption), the caption being the ``voice`` slot."""
         head_shape = (self.heads, self.head_dim)
+        if self.is_v4:
+            projected_v4 = []
+            for state, suffix in (
+                (conditions.text, "text"),
+                (conditions.speaker, "speaker"),
+                (conditions.voice, "caption"),
+            ):
+                wk, wv = getattr(self, "wk_" + suffix), getattr(self, "wv_" + suffix)
+                projected_v4.append(self.k_norm(wk(state).unflatten(-1, head_shape)))
+                projected_v4.append(wv(state).unflatten(-1, head_shape))
+            return tuple(projected_v4)
         projected = []
         for name in CONDITION_NAMES:
             state = getattr(conditions, name)
@@ -103,13 +135,18 @@ class JointAttention(nn.Module):
         conditions: Conditions,
         mask: torch.Tensor,
         context_kv: tuple[torch.Tensor, ...] | None = None,
+        v4_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``x`` (B, S, dim) are the target frames and ``mask`` (B, S) their validity;
         ``context_kv`` is ``project_context(conditions)`` when the caller has it."""
         b, n, d = x.shape
-        positions = conditions.target_start[:, None] + torch.arange(n, device=x.device)[None]
-        q = half_rotary(self.q_norm(self.wq(x).reshape(b, n, self.heads, self.head_dim)), positions)
-        k = half_rotary(self.k_norm(self.wk(x).reshape(b, n, self.heads, self.head_dim)), positions)
+        q = self.q_norm(self.wq(x).reshape(b, n, self.heads, self.head_dim))
+        k = self.k_norm(self.wk(x).reshape(b, n, self.heads, self.head_dim))
+        if v4_freqs is None:
+            positions = conditions.target_start[:, None] + torch.arange(n, device=x.device)[None]
+            q, k = half_rotary(q, positions), half_rotary(k, positions)
+        else:
+            q, k = v4_half_rotary(q, v4_freqs), v4_half_rotary(k, v4_freqs)
         v = self.wv(x).reshape(b, n, self.heads, self.head_dim)
         if context_kv is None:
             context_kv = self.project_context(conditions)
@@ -118,17 +155,17 @@ class JointAttention(nn.Module):
             keys.append(context_kv[i])
             values.append(context_kv[i + 1])
         # Independent condition dropout leaves arbitrary holes in the key mask.
-        allowed = torch.cat(
-            (
-                mask,
+        if self.is_v4:
+            context_masks = (conditions.text_mask, conditions.speaker_mask, conditions.voice_mask)
+        else:
+            context_masks = (
                 conditions.text_mask,
                 conditions.speaker_mask,
                 conditions.voice_mask,
                 conditions.style_mask,
                 conditions.prefix_mask,
-            ),
-            1,
-        )[:, None, None, :]
+            )
+        allowed = torch.cat((mask, *context_masks), 1)[:, None, None, :]
         y = F.scaled_dot_product_attention(
             q.transpose(1, 2),
             torch.cat(keys, 1).transpose(1, 2),
@@ -143,7 +180,7 @@ class DiffusionBlock(nn.Module):
     """Joint attention and SwiGLU MLP, each normalized and gated by the timestep embedding
     (``cond_embed``, see :class:`~irodori_tts.layers.LowRankAdaLN`)."""
 
-    def __init__(self, cfg: ModelConfig):
+    def __init__(self, cfg: AnyModelConfig):
         super().__init__()
         self.attention = JointAttention(cfg)
         self.mlp = SwiGLU(cfg.model_dim, int(cfg.model_dim * cfg.mlp_ratio))
@@ -167,9 +204,10 @@ class DiffusionBlock(nn.Module):
         conditions: Conditions,
         self_mask: torch.Tensor,
         context_kv: tuple[torch.Tensor, ...] | None = None,
+        v4_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         h, attention_gate = self.attention_adaln(x, cond_embed)
-        attention = self.attention(h, conditions, self_mask, context_kv)
+        attention = self.attention(h, conditions, self_mask, context_kv, v4_freqs)
         x = x + self.dropout(attention_gate * attention)
 
         h, mlp_gate = self.mlp_adaln(x, cond_embed)
@@ -177,7 +215,7 @@ class DiffusionBlock(nn.Module):
         return x
 
 
-def _timestep_mlp(cfg: ModelConfig) -> nn.Sequential:
+def _timestep_mlp(cfg: AnyModelConfig) -> nn.Sequential:
     """Maps a timestep embedding to the (shift, scale, gate) condition of the blocks."""
     return nn.Sequential(
         nn.Linear(cfg.timestep_embed_dim, cfg.model_dim, bias=False),
@@ -264,11 +302,14 @@ class TextToLatentRFDiT(nn.Module):
     - :meth:`duration_log_frames` runs the Duration Predictor on encoded conditions.
 
     :meth:`forward` combines them for training (see there).
+
+    With a :class:`~irodori_tts.config.V4ModelConfig` the model is a v4.1 model (see the
+    module docstring and :attr:`is_v4`).
     """
 
     def __init__(
         self,
-        cfg: ModelConfig,
+        cfg: AnyModelConfig,
         *,
         pretrained_backbone_config: dict[str, object] | None = None,
         load_pretrained_backbone_weights: bool = True,
@@ -276,6 +317,13 @@ class TextToLatentRFDiT(nn.Module):
         super().__init__()
         self.cfg = cfg
         self._train_mode = "rf"
+        if isinstance(cfg, V4ModelConfig):
+            self._init_v4(
+                cfg,
+                pretrained_backbone_config=pretrained_backbone_config,
+                load_pretrained_backbone_weights=load_pretrained_backbone_weights,
+            )
+            return
         if cfg.prefix_patch_size < 1:
             raise ValueError("prefix_patch_size must be positive")
         if cfg.prefix_dim % cfg.prefix_heads or (cfg.prefix_dim // cfg.prefix_heads) % 2:
@@ -304,7 +352,7 @@ class TextToLatentRFDiT(nn.Module):
         )
         self.text_norm = RMSNorm(cfg.text_dim, eps=cfg.norm_eps)
         self.speaker_norm = RMSNorm(cfg.speaker_dim, eps=cfg.norm_eps)
-        self.duration_predictor = None
+        self.duration_predictor: DurationPredictor | V4DurationPredictor | None = None
         if cfg.use_duration_predictor:
             self.duration_predictor = DurationPredictor(
                 text_dim=cfg.text_dim,
@@ -361,10 +409,83 @@ class TextToLatentRFDiT(nn.Module):
         )
         self.prefix_norm = RMSNorm(cfg.prefix_dim, eps=cfg.norm_eps)
 
+    def _init_v4(
+        self,
+        cfg: V4ModelConfig,
+        *,
+        pretrained_backbone_config: dict[str, object] | None,
+        load_pretrained_backbone_weights: bool,
+    ) -> None:
+        """
+        v4 系のチェックポイントと同じ名前・順序で各層を登録する。
+        本文とキャプションは事前学習済みのバックボーンを共有する。
+        スタイル専用の層と先行音声のエンコーダーは持たない。
+
+        Args:
+            cfg (V4ModelConfig): v4 系のモデル構成
+            pretrained_backbone_config (dict[str, object] | None): バックボーンの構成
+                None の場合は Hugging Face Hub から取得する
+            load_pretrained_backbone_weights (bool): Hub から重みを読み込む場合は True
+        """
+
+        self.pretrained_text_backbone = PretrainedTextBackbone(
+            cfg.text_tokenizer_repo,
+            revision=cfg.text_encoder_revision,
+            config_dict=pretrained_backbone_config,
+            load_pretrained_weights=load_pretrained_backbone_weights,
+        )
+        self.text_encoder = self._condition_projector(cfg.text_dim)
+        self.caption_encoder = self._condition_projector(cfg.caption_dim_resolved)
+        self.caption_norm = RMSNorm(cfg.caption_dim_resolved, eps=cfg.norm_eps)
+        self.speaker_encoder = LatentEncoder(
+            in_dim=cfg.latent_dim * cfg.speaker_patch_size,
+            dim=cfg.speaker_dim,
+            layers=cfg.speaker_layers,
+            heads=cfg.speaker_heads,
+            mlp_ratio=cfg.speaker_mlp_ratio_resolved,
+            norm_eps=cfg.norm_eps,
+            dropout=cfg.dropout,
+        )
+        self.text_norm = RMSNorm(cfg.text_dim, eps=cfg.norm_eps)
+        self.speaker_norm = RMSNorm(cfg.speaker_dim, eps=cfg.norm_eps)
+        self.duration_predictor = None
+        if cfg.use_duration_predictor:
+            self.duration_predictor = V4DurationPredictor(
+                text_dim=cfg.text_dim,
+                hidden_dim=cfg.duration_hidden_dim,
+                layers=cfg.duration_layers,
+                dropout=cfg.duration_dropout,
+                speaker_dim=cfg.speaker_dim,
+                caption_dim=cfg.caption_dim_resolved,
+                norm_eps=cfg.norm_eps,
+                token_init_frames=cfg.duration_token_init_frames,
+            )
+        self.cond_module = _timestep_mlp(cfg)
+        # v4 predicts RF velocity without an interval embedding
+        self.delta_cond_module = None
+        self.in_proj = nn.Linear(cfg.latent_dim, cfg.model_dim)
+        self.blocks = nn.ModuleList(DiffusionBlock(cfg) for _ in range(cfg.num_layers))
+        self.register_buffer(
+            "_v4_freqs", torch.empty(0, 0, dtype=torch.complex64), persistent=False
+        )
+        self.gradient_checkpointing = False
+        self.gradient_checkpointing_store_every = 0
+        self.out_norm = RMSNorm(cfg.model_dim, eps=cfg.norm_eps)
+        self.out_proj = nn.Linear(cfg.model_dim, cfg.latent_dim)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    @property
+    def is_v4(self) -> bool:
+        """Whether this is a v4.1 model: one caption in the ``voice`` slot, no style caption
+        and no preceding audio (continuation is not supported)."""
+        return isinstance(self.cfg, V4ModelConfig)
+
     def _add_special_token_embeddings(self, *, mean_resizing: bool) -> None:
         """Grow the text backbone's input embeddings by the configured special tokens,
         unless its vocabulary already includes them."""
         cfg = self.cfg
+        assert not isinstance(cfg, V4ModelConfig)
         backbone = self.pretrained_text_backbone.backbone
         size = backbone.get_input_embeddings().num_embeddings
         self.source_vocab_size = size
@@ -398,6 +519,8 @@ class TextToLatentRFDiT(nn.Module):
 
     def enable_meanflow_parameterization(self) -> None:
         """Convert a loaded RF model into a zero-initialized MeanFlow student."""
+        if isinstance(self.cfg, V4ModelConfig):
+            raise ValueError("MeanFlow distillation is not available for v4.1 models.")
         if self.delta_cond_module is None:
             reference = next(self.cond_module.parameters())
             self._add_meanflow_delta_condition()
@@ -417,7 +540,8 @@ class TextToLatentRFDiT(nn.Module):
         self.gradient_checkpointing = bool(enabled)
         self.gradient_checkpointing_store_every = int(store_every)
         self.pretrained_text_backbone.set_gradient_checkpointing(enabled)
-        self.pretrained_caption_backbone.set_gradient_checkpointing(enabled)
+        if not self.is_v4:
+            self.pretrained_caption_backbone.set_gradient_checkpointing(enabled)
 
     def enable_speaker_inversion(
         self,
@@ -446,10 +570,10 @@ class TextToLatentRFDiT(nn.Module):
 
     def condition_token_embedding_keys(self) -> set[str]:
         """Only input word embeddings may grow when control tokens are appended."""
-        weights = {
-            id(backbone.backbone.get_input_embeddings().weight)
-            for backbone in (self.pretrained_text_backbone, self.pretrained_caption_backbone)
-        }
+        backbones = [self.pretrained_text_backbone]
+        if not self.is_v4:
+            backbones.append(self.pretrained_caption_backbone)
+        weights = {id(backbone.backbone.get_input_embeddings().weight) for backbone in backbones}
         return {name for name, parameter in self.named_parameters() if id(parameter) in weights}
 
     def set_train_mode(self, train_mode: str) -> None:
@@ -499,6 +623,7 @@ class TextToLatentRFDiT(nn.Module):
         v5 の voice と style はキャプション用のバックボーンを共有する。
         voice には `caption_encoder` と `caption_norm` を使う。
         style には `style_encoder` と `style_norm` を使う。
+        v4 系では voice だけを使い、本文と同じバックボーンで符号化する。
         有効なトークンがない行は、Attention で全要素をマスクせず、出力をゼロにする。
 
         Args:
@@ -510,11 +635,19 @@ class TextToLatentRFDiT(nn.Module):
             torch.Tensor: 正規化済みのキャプションの状態 (B, S, caption_dim)
 
         Raises:
-            ValueError: `kind` が voice と style のどちらでもない場合
+            ValueError: 未知の `kind` を指定した場合、または v4 系で style を指定した場合
         """
 
         if kind not in ("voice", "style"):
             raise ValueError(f"Unknown caption kind: {kind!r}; expected 'voice' or 'style'.")
+        if self.is_v4:
+            if kind == "style":
+                raise ValueError(
+                    "v4.1 models have one caption in the voice slot and no style caption."
+                )
+            return self.caption_norm(
+                self._encode_tokens(self.caption_encoder, self.pretrained_text_backbone, ids, mask)
+            )
         if kind == "voice":
             return self.caption_norm(
                 self._encode_tokens(
@@ -586,9 +719,9 @@ class TextToLatentRFDiT(nn.Module):
                 先頭のトークンは有効なパッチの平均
         """
 
-        ref, speaker_mask = patch_sequence_with_mask(
-            ref_latent, ref_mask, self.cfg.speaker_patch_size
-        )
+        # A partial reference patch is a valid speaker token only in v5
+        patch = patch_complete_sequence_with_mask if self.is_v4 else patch_sequence_with_mask
+        ref, speaker_mask = patch(ref_latent, ref_mask, self.cfg.speaker_patch_size)
         speaker = self.speaker_norm(self.speaker_encoder(ref, speaker_mask))
         return _prepend_masked_mean_token(speaker, speaker_mask)
 
@@ -602,7 +735,11 @@ class TextToLatentRFDiT(nn.Module):
         speaker encoder, but the keys the DiT attends to carry the first frame of each
         patch, counted from the start of the preceding audio. The target starts at the
         real length of that audio, never the padded length.
+
+        A v4.1 model has no preceding-audio encoder.
         """
+        if isinstance(self.cfg, V4ModelConfig):
+            raise ValueError("v4.1 models do not support preceding audio (continuation).")
         target_start = mask.sum(1)
         patched, patch_mask = patch_sequence_with_mask(latent, mask, self.cfg.prefix_patch_size)
         positions = (
@@ -624,7 +761,12 @@ class TextToLatentRFDiT(nn.Module):
         With ``include_prefix=False`` the preceding audio is left out (one masked
         placeholder patch) and the target start is the batch's ``target_start``: the
         Duration Predictor does not use it, and the sampler encodes it separately.
+
+        A v4.1 model reads its caption from ``voice_ids`` / ``voice_mask``; its style and
+        preceding audio are masked placeholders and its target starts at frame 0.
         """
+        if self.is_v4:
+            return self._encode_v4_conditions(batch)
         text = self.encode_text(batch["text_ids"], batch["text_mask"])
         voice_mask = batch["voice_mask"]
         if batch.get("voice_state_override") is not None:
@@ -659,6 +801,55 @@ class TextToLatentRFDiT(nn.Module):
             prefix_mask,
             prefix_positions,
             target_start,
+        )
+
+    def _encode_v4_conditions(self, batch: Mapping[str, torch.Tensor]) -> Conditions:
+        """
+        v4 系の本文・話者・キャプションを符号化する。
+
+        単一のキャプションを本文と同じバックボーンで符号化し、`voice` に格納する。
+        スタイルと先行音声には、マスクで無効にしたトークンを1つずつ入れる。
+        先行音声がないため、生成は常にフレーム0から始まる。
+
+        Args:
+            batch (Mapping[str, torch.Tensor]): 本文とキャプションの ID 列・マスクと参照音声
+                話者条件は `speaker_state_override` で指定できる。
+                本文は `text_state_override` と `text_mask_override` を指定すると再利用する。
+                キャプションは `voice_state_override` と `voice_mask_override` で再利用する
+
+        Returns:
+            Conditions: エンコードした条件
+        """
+
+        # Reading control supplies the encoded text before condition dropout
+        text_mask = batch["text_mask"]
+        if batch.get("text_state_override") is not None:
+            text, text_mask = batch["text_state_override"], batch["text_mask_override"]
+        else:
+            text = self.encode_text(batch["text_ids"], text_mask)
+        # Reuse caller-provided caption states without re-encoding the string
+        caption_mask = batch["voice_mask"]
+        if batch.get("voice_state_override") is not None:
+            caption, caption_mask = batch["voice_state_override"], batch["voice_mask_override"]
+        else:
+            caption = self.encode_caption("voice", batch["voice_ids"], caption_mask)
+        speaker, speaker_mask = self._encode_speaker(batch, text)
+        rows = text.shape[0]
+        empty_mask = batch["text_mask"].new_zeros(rows, 1)
+        empty_index = batch["text_ids"].new_zeros(rows, 1)
+        return Conditions(
+            text,
+            text_mask,
+            speaker,
+            speaker_mask,
+            caption,
+            caption_mask,
+            caption.new_zeros(rows, 1, caption.shape[-1]),
+            empty_mask,
+            text.new_zeros(rows, 1, self.cfg.speaker_dim),
+            empty_mask,
+            empty_index,
+            empty_index[:, 0],
         )
 
     def project_context(self, conditions: Conditions) -> ContextKV:
@@ -710,13 +901,28 @@ class TextToLatentRFDiT(nn.Module):
         cond_embed = self._timestep_condition(t, delta_t, x_t.dtype)
 
         x = self.in_proj(x_t)
+        v4_freqs = None
+        if self.is_v4:
+            # v4 uses the same CPU-computed angles for every row and every block.
+            if self._v4_freqs.shape[0] < x.shape[1]:
+                self._v4_freqs = precompute_freqs_cis(
+                    self.cfg.model_dim // self.cfg.num_heads, x.shape[1]
+                ).to(x.device)
+            v4_freqs = self._v4_freqs[: x.shape[1]]
         use_checkpoint = self.gradient_checkpointing and self.training and context_kv is None
         store_every = max(0, int(self.gradient_checkpointing_store_every))
         for i, block in enumerate(self.blocks):
             store_this_block = store_every > 0 and (i % store_every == store_every - 1)
             if use_checkpoint and not store_this_block:
                 x = _torch_checkpoint(
-                    block, x, cond_embed, conditions, latent_mask, use_reentrant=False
+                    block,
+                    x,
+                    cond_embed,
+                    conditions,
+                    latent_mask,
+                    None,
+                    v4_freqs,
+                    use_reentrant=False,
                 )
             else:
                 x = block(
@@ -725,6 +931,7 @@ class TextToLatentRFDiT(nn.Module):
                     conditions,
                     latent_mask,
                     None if context_kv is None else context_kv[i],
+                    v4_freqs,
                 )
 
         x = self.out_norm(x)
@@ -739,6 +946,17 @@ class TextToLatentRFDiT(nn.Module):
         if self.duration_predictor is None:
             raise RuntimeError("Duration predictor is disabled for this model.")
         # The duration loss never updates the condition encoders.
+        # LoRA can wrap the predictor, so dispatch on the model family
+        if self.is_v4:
+            # The voice slot carries the single v4 caption
+            return self.duration_predictor(
+                conditions.text.detach(),
+                text_mask=conditions.text_mask,
+                speaker_state=conditions.speaker.detach(),
+                has_speaker=conditions.speaker_mask.any(1),
+                caption_state=conditions.voice.detach(),
+                caption_mask=conditions.voice_mask,
+            ).float()
         prediction = self.duration_predictor(
             conditions.text.detach(),
             text_mask=conditions.text_mask,

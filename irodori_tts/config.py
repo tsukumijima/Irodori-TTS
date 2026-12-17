@@ -87,6 +87,166 @@ class ModelConfig:
         return self.text_vocab_size + len(self.text_special_tokens_resolved)
 
 
+# v4-Small and v4.1-Small share this architecture
+V4_DURATION_ARCHITECTURE = "token_sum_dual_adarn_zero_no_aux"
+
+
+@dataclass
+class V4ModelConfig:
+    """
+    Configuration shared by v4-Small and v4.1-Small.
+
+    Both releases store the same fields, including unused training options. Keep
+    them here so a checkpoint can be exported again with its original schema.
+    """
+
+    latent_dim: int = 128
+    latent_patch_size: int = 1
+    model_dim: int = 2048
+    num_layers: int = 24
+    num_heads: int = 16
+    mlp_ratio: float = 2.875
+    text_mlp_ratio: float | None = 2.6
+    speaker_mlp_ratio: float | None = 2.6
+    dropout: float = 0.0
+    text_vocab_size: int = 102400
+    text_tokenizer_repo: str = "sbintuitions/sarashina2.2-0.5b"
+    text_encoder_revision: str | None = None
+    text_add_bos: bool = True
+    text_encoder_type: str = "pretrained"
+    pretrained_projector_type: str = "residual_mlp"
+    pretrained_projector_hidden_ratio: float = 2.0
+    pretrained_projector_dropout: float = 0.0
+    text_dim: int = 1280
+    text_layers: int = 14
+    text_heads: int = 10
+    use_caption_condition: bool = True
+    use_speaker_condition: bool | None = True
+    caption_vocab_size: int | None = None
+    caption_tokenizer_repo: str | None = None
+    caption_add_bos: bool | None = None
+    caption_dim: int | None = None
+    caption_layers: int | None = None
+    caption_heads: int | None = None
+    caption_mlp_ratio: float | None = None
+    speaker_dim: int = 1280
+    speaker_layers: int = 14
+    speaker_heads: int = 10
+    speaker_patch_size: int = 1
+    timestep_embed_dim: int = 512
+    adaln_rank: int = 256
+    norm_eps: float = 1e-5
+    use_duration_predictor: bool = False
+    duration_aux_dim: int = 14
+    duration_hidden_dim: int = 1024
+    duration_layers: int = 3
+    duration_dropout: float = 0.1
+    duration_attention_heads: int = 8
+    duration_architecture: str = "token_sum_adarn_zero_no_aux"
+    duration_token_init_frames: float = 9.0
+    duration_speaker_fusion: str = "adarn_zero"
+    duration_caption_fusion: str = "adarn_zero"
+    duration_caption_pooling: str = "masked_mean"
+
+    def __post_init__(self) -> None:
+        # These options determine the encoder layout of the published v4 weights
+        required_values = {
+            "latent_patch_size": 1,
+            "text_encoder_type": "pretrained",
+            "pretrained_projector_type": "residual_mlp",
+            "use_caption_condition": True,
+            "use_speaker_condition": True,
+        }
+        for name, required in required_values.items():
+            if getattr(self, name) != required:
+                raise ValueError(
+                    f"v4.1 model config requires {name}={required!r}, got {getattr(self, name)!r}."
+                )
+        # Text and captions share the same pretrained backbone
+        for name, text_name in (
+            ("caption_vocab_size", "text_vocab_size"),
+            ("caption_tokenizer_repo", "text_tokenizer_repo"),
+            ("caption_add_bos", "text_add_bos"),
+        ):
+            value = getattr(self, name)
+            if value is not None and value != getattr(self, text_name):
+                raise ValueError(
+                    f"v4.1 model config requires {name} to equal {text_name}: "
+                    f"{value!r} != {getattr(self, text_name)!r}."
+                )
+        if self.use_duration_predictor and (
+            self.duration_architecture != V4_DURATION_ARCHITECTURE
+            or self.duration_speaker_fusion != "adarn_zero"
+            or self.duration_caption_fusion != "adarn_zero"
+            or self.duration_caption_pooling != "masked_mean"
+        ):
+            raise ValueError(
+                "v4.1 model config supports only the Duration Predictor of the published "
+                f"weights: duration_architecture={V4_DURATION_ARCHITECTURE!r} with adarn_zero "
+                "speaker and caption fusion and masked_mean caption pooling."
+            )
+
+    @property
+    def caption_dim_resolved(self) -> int:
+        # An omitted caption width inherits the text width
+        return self.text_dim if self.caption_dim is None else int(self.caption_dim)
+
+    @property
+    def speaker_mlp_ratio_resolved(self) -> float:
+        return self.mlp_ratio if self.speaker_mlp_ratio is None else float(self.speaker_mlp_ratio)
+
+    @property
+    def text_special_tokens_resolved(self) -> tuple[str, ...]:
+        # v4 has no control tokens
+        return ()
+
+    @property
+    def text_vocab_size_resolved(self) -> int:
+        return self.text_vocab_size
+
+    @property
+    def flow_parameterization(self) -> str:
+        # Only v5 supports MeanFlow
+        return "rf_velocity"
+
+
+AnyModelConfig = ModelConfig | V4ModelConfig
+
+_V5_MODEL_FIELDS = frozenset(f.name for f in fields(ModelConfig))
+_V4_MODEL_FIELDS = frozenset(f.name for f in fields(V4ModelConfig))
+
+
+def is_v4_model_config_keys(keys: set[str] | frozenset[str]) -> bool:
+    """
+    Identify the v4 schema without interpreting partial v5 overrides as v4.
+
+    Args:
+        keys (set[str] | frozenset[str]): Model configuration keys
+
+    Returns:
+        bool: Whether the keys belong to v4 and include a v4-only setting
+    """
+
+    return bool(keys - _V5_MODEL_FIELDS) and keys <= _V4_MODEL_FIELDS
+
+
+def merge_model_config_overrides(overrides: object | None, section: str) -> AnyModelConfig:
+    """
+    Apply a model section to the defaults for its checkpoint family.
+
+    Args:
+        overrides (object | None): Model section of the recipe
+        section (str): Section name for validation errors
+
+    Returns:
+        AnyModelConfig: Validated model configuration
+    """
+
+    if isinstance(overrides, dict) and is_v4_model_config_keys(frozenset(overrides)):
+        return merge_dataclass_overrides(V4ModelConfig(), overrides, section)
+    return merge_dataclass_overrides(ModelConfig(), overrides, section)
+
+
 @dataclass
 class SamplingConfig:
     # Longest clip, and therefore the longest target generated in one pass.
@@ -172,6 +332,10 @@ class TrainConfig:
     # style caption usually restates those tags, so a higher rate here makes the tag
     # the only carrier of that information more often. None: style_condition_dropout.
     style_condition_dropout_tagged: float | None = None
+    # v4 uses one caption alongside the reference, with independent dropout
+    max_caption_len: int = 512
+    caption_condition_dropout: float = 0.1
+    duration_caption_dropout: float = 0.1
     # Initial value of text control tokens appended to a pretrained vocabulary:
     # {"<whisper>": ["▁whisper"], "</whisper>": ["</", "▁whisper"]} averages the
     # copied embedding rows of the listed vocabulary tokens. Tokens without an
@@ -287,7 +451,7 @@ def save_json(path: str | Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def dump_configs(path: str | Path, model_cfg: ModelConfig, train_cfg: TrainConfig) -> None:
+def dump_configs(path: str | Path, model_cfg: AnyModelConfig, train_cfg: TrainConfig) -> None:
     """Write the configs in the layout `train.py --config` reads."""
     train = asdict(train_cfg)
     sampling = train.pop("sampling")

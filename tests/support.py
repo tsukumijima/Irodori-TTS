@@ -25,8 +25,8 @@ from irodori_tts.checkpoint import (
     load_training_checkpoint,
     read_v5_model_config,
 )
-from irodori_tts.config import ModelConfig, TrainConfig
-from irodori_tts.duration_predictor import DurationPredictor
+from irodori_tts.config import ModelConfig, TrainConfig, V4ModelConfig
+from irodori_tts.duration_predictor import DurationPredictor, V4DurationPredictor
 from irodori_tts.duration_units import bracket_token_codes
 from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.training.checkpoints import save_checkpoint
@@ -458,6 +458,11 @@ def v41_target(config):
     )
 
 
+def tiny_v4_model(**changes):
+    """A tiny v4.1 model (built from the model config of :func:`v41_config`)."""
+    return TextToLatentRFDiT(V4ModelConfig(**v41_config(**changes)))
+
+
 def input_embedding_weight(text_backbone) -> torch.Tensor:
     """
     事前学習済みテキストバックボーンの入力埋め込み行列を返す。
@@ -503,4 +508,20 @@ def v5_duration_predictor(model: torch.nn.Module) -> DurationPredictor:
 
     predictor = model.duration_predictor
     assert isinstance(predictor, DurationPredictor)
+    return predictor
+
+
+def v4_duration_predictor(model: torch.nn.Module) -> V4DurationPredictor:
+    """
+    v4.1 のモデルの Duration Predictor を返す。
+
+    Args:
+        model (torch.nn.Module): Duration Predictor を持つ v4.1 のモデル
+
+    Returns:
+        V4DurationPredictor: モデルの Duration Predictor
+    """
+
+    predictor = model.duration_predictor
+    assert isinstance(predictor, V4DurationPredictor)
     return predictor

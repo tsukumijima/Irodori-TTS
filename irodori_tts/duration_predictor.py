@@ -17,7 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .duration_units import DurationTokenLayout, build_duration_token_layout
-from .layers import RMSNorm, SwiGLU
+from .layers import RMSNorm, SwiGLU, masked_mean
 
 
 # Largest |log| rate a duration scope tag can apply to its tokens.
@@ -357,3 +357,195 @@ class DurationPredictor(nn.Module):
         ``forward`` predicts for it."""
         _, flat_frames, text_mask = self._frames(text_state, **inputs)
         return flat_frames.new_zeros(text_mask.shape).masked_scatter(text_mask, flat_frames)
+
+
+class V4DurationSwiGLUBlock(nn.Module):
+    """
+    v4 系の Duration Predictor で話者とキャプションを反映する SwiGLU ブロック。
+    それぞれのベクトルで AdaRN-Zero の変調量を決める。
+    学習済みの重みに合わせて `modulation` と `caption_modulation` の両方にバイアスを持たせる。
+    """
+
+    def __init__(
+        self,
+        *,
+        dim: int,
+        hidden_dim: int,
+        dropout: float,
+        norm_eps: float,
+        speaker_dim: int,
+        caption_dim: int,
+    ):
+        """
+        Args:
+            dim (int): トークン表現の幅
+            hidden_dim (int): SwiGLU の中間層の幅
+            dropout (float): 残差に掛けるドロップアウト率
+            norm_eps (float): RMSNorm の epsilon
+            speaker_dim (int): 話者ベクトルの幅
+            caption_dim (int): キャプションベクトルの幅
+        """
+
+        super().__init__()
+        self.norm = RMSNorm(dim, eps=norm_eps)
+        self.mlp = SwiGLU(dim, hidden_dim)
+        self.dropout = nn.Dropout(dropout)
+        # 新しいブロックが条件を無視して始まるよう、変調の射影はゼロで初期化する
+        self.modulation = DurationSwiGLUBlock._zero_modulation(speaker_dim, dim)
+        self.caption_modulation = DurationSwiGLUBlock._zero_modulation(caption_dim, dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        speaker_vec: torch.Tensor,
+        caption_vec: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Args:
+            x (torch.Tensor): トークン表現 (B, S, dim)
+            speaker_vec (torch.Tensor): 話者ベクトル (B, speaker_dim)
+            caption_vec (torch.Tensor): キャプションベクトル (B, caption_dim)
+
+        Returns:
+            torch.Tensor: 変調した SwiGLU の出力を足したトークン表現 (B, S, dim)
+        """
+
+        h = self.norm(x)
+        modulation = self.modulation(F.silu(speaker_vec)) + self.caption_modulation(
+            F.silu(caption_vec)
+        )
+        shift, scale, gate = (part.unsqueeze(1) for part in modulation.chunk(3, dim=-1))
+        h = h * (1.0 + scale) + shift
+        return x + self.dropout(torch.tanh(gate) * self.mlp(h))
+
+
+class V4DurationPredictor(nn.Module):
+    """
+    v4.1 の Duration Predictor (`token_sum_dual_adarn_zero_no_aux`)。
+
+    本文のトークンごとにフレーム数を予測し、合計の `log1p(frames)` を行ごとに返す。
+    タグが囲む範囲やブラケットを単位とする処理は行わない。
+    話者とキャプションのベクトルで全ブロックを変調する。
+    指定のない条件には学習済みの null ベクトルを使う。
+    """
+
+    def __init__(
+        self,
+        *,
+        text_dim: int,
+        hidden_dim: int,
+        layers: int,
+        dropout: float,
+        speaker_dim: int,
+        caption_dim: int,
+        norm_eps: float,
+        token_init_frames: float,
+    ):
+        """
+        Args:
+            text_dim (int): テキスト状態の幅
+            hidden_dim (int): トークン表現の幅
+            layers (int): SwiGLU ブロックの数
+            dropout (float): 残差に掛けるドロップアウト率
+            speaker_dim (int): 話者状態の幅
+            caption_dim (int): キャプション状態の幅
+            norm_eps (float): RMSNorm の epsilon
+            token_init_frames (float): 学習開始時に1トークンが予測するフレーム数
+        """
+
+        super().__init__()
+        for name, value in (
+            ("text_dim", text_dim),
+            ("hidden_dim", hidden_dim),
+            ("layers", layers),
+            ("speaker_dim", speaker_dim),
+            ("caption_dim", caption_dim),
+            ("token_init_frames", token_init_frames),
+        ):
+            if value <= 0:
+                raise ValueError(f"duration predictor {name} must be > 0, got {value}")
+        self.text_dim = int(text_dim)
+        self.speaker_dim = int(speaker_dim)
+        self.caption_dim = int(caption_dim)
+        # 登録順は v4.1 の学習チェックポイントの optimizer 状態の並びと一致させる
+        self.null_speaker = nn.Parameter(torch.zeros(int(speaker_dim)))
+        self.null_caption = nn.Parameter(torch.zeros(int(caption_dim)))
+        self.token_input_proj = nn.Linear(int(text_dim), int(hidden_dim))
+        self.token_blocks = nn.ModuleList(
+            V4DurationSwiGLUBlock(
+                dim=int(hidden_dim),
+                hidden_dim=int(hidden_dim),
+                dropout=float(dropout),
+                norm_eps=float(norm_eps),
+                speaker_dim=int(speaker_dim),
+                caption_dim=int(caption_dim),
+            )
+            for _ in range(int(layers))
+        )
+        self.token_out_norm = RMSNorm(int(hidden_dim), eps=float(norm_eps))
+        self.token_out_proj = nn.Linear(int(hidden_dim), 1)
+        nn.init.zeros_(self.token_out_proj.weight)
+        nn.init.constant_(
+            self.token_out_proj.bias,
+            float(math.log(math.expm1(float(token_init_frames)))),
+        )
+
+    def forward(
+        self,
+        text_state: torch.Tensor,
+        *,
+        text_mask: torch.Tensor,
+        speaker_state: torch.Tensor,
+        has_speaker: torch.Tensor,
+        caption_state: torch.Tensor,
+        caption_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Args:
+            text_state (torch.Tensor): テキスト状態 (B, S, text_dim)
+            text_mask (torch.Tensor): テキストの有効トークン (B, S)
+            speaker_state (torch.Tensor): 話者状態 (B, S', speaker_dim)。先頭の要約だけを使う
+            has_speaker (torch.Tensor): 話者条件を持つ行 (B,)。False の行は null ベクトルを使う
+            caption_state (torch.Tensor): キャプション状態 (B, S'', caption_dim)
+            caption_mask (torch.Tensor): キャプションの有効トークン (B, S'')
+                すべて無効な行には null ベクトルを使う
+
+        Returns:
+            torch.Tensor: 行ごとの `log1p(frames)` (B,)
+        """
+
+        if text_state.ndim != 3 or text_state.shape[-1] != self.text_dim:
+            raise ValueError(
+                f"text_state must have shape (B, S, {self.text_dim}), got {tuple(text_state.shape)}"
+            )
+        if speaker_state.shape[-1] != self.speaker_dim:
+            raise ValueError(
+                f"speaker_state last dim must be {self.speaker_dim}, got {speaker_state.shape[-1]}"
+            )
+        if caption_state.shape[-1] != self.caption_dim:
+            raise ValueError(
+                f"caption_state last dim must be {self.caption_dim}, got {caption_state.shape[-1]}"
+            )
+        text_state, text_mask = _ensure_nonempty_rows(text_state, text_mask)
+        batch_size, dtype = text_state.shape[0], text_state.dtype
+        # 話者は参照音声の要約トークン、キャプションは有効トークンの平均で1本のベクトルにする
+        null_speaker = self.null_speaker.to(dtype=dtype)[None, :].expand(batch_size, -1)
+        speaker_vec = torch.where(
+            has_speaker.to(device=text_state.device, dtype=torch.bool)[:, None],
+            speaker_state[:, 0].to(dtype=dtype),
+            null_speaker,
+        )
+        caption_mask = caption_mask.to(device=text_state.device, dtype=torch.bool)
+        null_caption = self.null_caption.to(dtype=dtype)[None, :].expand(batch_size, -1)
+        caption_vec = torch.where(
+            caption_mask.any(dim=1, keepdim=True),
+            masked_mean(caption_state.to(dtype=dtype), caption_mask),
+            null_caption,
+        )
+        h = self.token_input_proj(text_state)
+        for block in self.token_blocks:
+            h = block(h, speaker_vec, caption_vec)
+        token_logits = self.token_out_proj(self.token_out_norm(h)).squeeze(-1)
+        token_frames = F.softplus(token_logits.float())
+        total_frames = (token_frames * text_mask.to(dtype=token_frames.dtype)).sum(dim=1)
+        return torch.log1p(total_frames.clamp_min(0.0))

@@ -178,6 +178,7 @@ def encode_strict(
     limit: int,
     name: str,
     *,
+    pad_to_limit: bool = False,
     present: Sequence[bool] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Token ids (B, S), right-padded, and their mask (B, S) for a batch of strings.
@@ -198,6 +199,9 @@ def encode_strict(
                 f"{name} row {row}: {ids.numel()} tokens outside [1,{limit}]; truncation is disabled"
             )
     ids = pad_sequence(encoded, batch_first=True, padding_value=tokenizer.pad_token_id)
+    if pad_to_limit:
+        # v4 used fixed widths for both attention and dropout.
+        ids = torch.nn.functional.pad(ids, (0, limit - ids.shape[1]), value=tokenizer.pad_token_id)
     mask = torch.arange(ids.shape[1])[None] < torch.tensor([len(x) for x in encoded])[:, None]
     return ids, mask
 
@@ -283,3 +287,61 @@ def encode_text_conditions(
         mask &= torch.tensor(present)[:, None]
         out[name + "_ids"], out[name + "_mask"] = ids, mask
     return out
+
+
+def encode_v4_text_conditions(
+    tokenizer: PretrainedTextTokenizer,
+    texts: Sequence[str],
+    captions: Sequence[str],
+    *,
+    max_text_len: int,
+    max_caption_len: int,
+    caption_tokenizer: PretrainedTextTokenizer | None = None,
+) -> dict[str, torch.Tensor]:
+    """
+    v4 系の学習時と同じ固定長で本文とキャプションを符号化する。
+
+    キャプションには接頭辞を付けず、結果を `voice_ids` と `voice_mask` に格納する。
+    キャプションが空の行では、すべてのトークンをマスクで無効にする。
+    スタイル用の `style_ids` と `style_mask` には無効なトークンを1つだけ入れる。
+    本文もキャプションも、上限を超えた場合は切り詰めずにエラーにする。
+
+    Args:
+        tokenizer (PretrainedTextTokenizer): 本文を符号化するトークナイザ
+        texts (Sequence[str]): 各行の本文
+        captions (Sequence[str]): 各行のキャプション (空文字列はキャプションなし)
+        max_text_len (int): 本文のトークン上限
+        max_caption_len (int): キャプションのトークン上限
+        caption_tokenizer (PretrainedTextTokenizer | None): キャプション用のトークナイザー
+            None の場合は本文用のトークナイザーを使う
+
+    Returns:
+        dict[str, torch.Tensor]: `text_*`・`voice_*`・`style_*` の ID (B, S) と bool マスク (B, S)
+    """
+
+    if len(texts) != len(captions):
+        raise ValueError("texts and captions must have the same number of rows")
+    text_ids, text_mask = encode_strict(tokenizer, texts, max_text_len, "text", pad_to_limit=True)
+    caption_tokenizer = caption_tokenizer or tokenizer
+    rows = [index for index, caption in enumerate(captions) if caption.strip()]
+    voice_ids = torch.full(
+        (len(texts), max_caption_len), caption_tokenizer.pad_token_id, dtype=torch.long
+    )
+    voice_mask = torch.zeros_like(voice_ids, dtype=torch.bool)
+    if rows:
+        encoded, valid = encode_strict(
+            caption_tokenizer,
+            [captions[index].strip() for index in rows],
+            max_caption_len,
+            "caption",
+            pad_to_limit=True,
+        )
+        voice_ids[rows], voice_mask[rows] = encoded, valid
+    return {
+        "text_ids": text_ids,
+        "text_mask": text_mask,
+        "voice_ids": voice_ids,
+        "voice_mask": voice_mask,
+        "style_ids": torch.full((len(texts), 1), tokenizer.pad_token_id, dtype=torch.long),
+        "style_mask": torch.zeros((len(texts), 1), dtype=torch.bool),
+    }

@@ -4,7 +4,8 @@ safetensors file that inference loads (see ``irodori_tts/checkpoint.py`` for the
 
 The tokenizer is written to a ``tokenizer/`` directory beside the output. Both are written
 to a temporary directory first and published together (see
-:class:`irodori_tts.checkpoint_export.CheckpointPublisher`).
+:class:`irodori_tts.checkpoint_export.CheckpointPublisher`). v5 and v4.1 checkpoints are
+exported in their own formats.
 """
 
 from __future__ import annotations
@@ -27,10 +28,10 @@ from irodori_tts.checkpoint import (
     load_torch_payload,
     load_training_checkpoint,
     normalize_checkpoint_path,
-    read_v5_model_config,
+    read_model_config,
 )
 from irodori_tts.checkpoint_export import CheckpointPublisher
-from irodori_tts.config import ModelConfig
+from irodori_tts.config import AnyModelConfig
 from irodori_tts.lora import (
     LORA_ADAPTER_STATE_NAMES,
     LORA_METADATA_NAME,
@@ -46,7 +47,7 @@ class ExportSource(NamedTuple):
     """A model ready to be written: its weights (contiguous, on the CPU) and configs."""
 
     state: dict[str, torch.Tensor]
-    model_cfg: ModelConfig
+    model_cfg: AnyModelConfig
     train_config: dict[str, Any] | None
     text_encoder_config: dict[str, Any] | None
     # The checkpoint whose bundled tokenizer is exported again; None takes the tokenizer
@@ -76,7 +77,7 @@ def _load_training_source(path: Path) -> ExportSource:
     checkpoint = load_training_checkpoint(path, mmap=True)
     return ExportSource(
         state=_exportable_state(checkpoint.state),
-        model_cfg=read_v5_model_config(checkpoint.model_config),
+        model_cfg=read_model_config(checkpoint.model_config),
         train_config=checkpoint.train_config,
         text_encoder_config=checkpoint.text_encoder_config,
         tokenizer_checkpoint=None,
@@ -176,7 +177,7 @@ def _adapter_tensor_names(adapter_dir: Path) -> set[str]:
 
 
 def _load_merge_base(
-    cfg: ModelConfig,
+    cfg: AnyModelConfig,
     base_state: dict[str, torch.Tensor],
     base_model_cfg: dict[str, Any],
     base_text_encoder_config: dict[str, Any] | None,
@@ -193,7 +194,7 @@ def _load_merge_base(
     ``base_state`` is emptied: each tensor is released once the model holds its value, so
     that the base is not kept in memory next to the model.
     """
-    base_cfg = read_v5_model_config(base_model_cfg)
+    base_cfg = read_model_config(base_model_cfg)
     check_model_config_compatibility(base_path, base_cfg, cfg)
     if base_cfg.flow_parameterization != cfg.flow_parameterization:
         raise ValueError(
@@ -276,7 +277,7 @@ def _load_adapter_source(adapter_dir: Path, *, base_checkpoint: str | None) -> E
             "LoRA merge requires the matching full-precision base checkpoint. Merge the adapter "
             "first, then quantize the merged safetensors checkpoint."
         )
-    model_cfg = read_v5_model_config(model_cfg_dict)
+    model_cfg = read_model_config(model_cfg_dict)
 
     base_dtypes = {key: value.dtype for key, value in base.state.items()}
     model = _load_merge_base(
@@ -302,7 +303,7 @@ def _load_adapter_source(adapter_dir: Path, *, base_checkpoint: str | None) -> E
 # ------------------------------------------------------------------------------- writing
 
 
-def _download_text_encoder_config(model_cfg: ModelConfig) -> dict[str, Any]:
+def _download_text_encoder_config(model_cfg: AnyModelConfig) -> dict[str, Any]:
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(
@@ -314,7 +315,7 @@ def _download_text_encoder_config(model_cfg: ModelConfig) -> dict[str, Any]:
 
 
 def _export_tokenizer(
-    model_cfg: ModelConfig, tokenizer_dir: Path, *, source_checkpoint: Path | None = None
+    model_cfg: AnyModelConfig, tokenizer_dir: Path, *, source_checkpoint: Path | None = None
 ) -> Path:
     """Save the model's tokenizer, control tokens included, to ``tokenizer_dir``."""
     tokenizer_source = model_cfg.text_tokenizer_repo

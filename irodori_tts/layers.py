@@ -141,6 +141,25 @@ def half_rotary(x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
     return torch.cat((rotary(a, positions), b), dim=-2)
 
 
+def v4_half_rotary(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    """
+    Rotate the first half of the heads with the real-valued arithmetic used by v4.
+
+    Args:
+        x (torch.Tensor): Queries or keys of shape (B, S, H, Dh)
+        freqs (torch.Tensor): Precomputed rotation factors of shape (S, Dh / 2)
+
+    Returns:
+        torch.Tensor: Rotated queries or keys in the input dtype
+    """
+
+    a, b = x.chunk(2, dim=-2)
+    cos, sin = freqs.real[None, :, None], freqs.imag[None, :, None]
+    u, v = a.float()[..., 0::2], a.float()[..., 1::2]
+    rotated = torch.stack((u * cos - v * sin, u * sin + v * cos), -1).flatten(-2)
+    return torch.cat((rotated.to(x.dtype), b), dim=-2)
+
+
 def patch_sequence_with_mask(
     seq: torch.Tensor,
     mask: torch.Tensor,
@@ -174,6 +193,48 @@ def patch_sequence_with_mask(
     return (
         seq.reshape(bsz, -1, dim * patch_size),
         mask.reshape(bsz, -1, patch_size).any(dim=-1),
+    )
+
+
+def patch_complete_sequence_with_mask(
+    seq: torch.Tensor,
+    mask: torch.Tensor,
+    patch_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    v4 系の参照エンコーダーに合わせて、参照音声を時間方向にパッチに分ける。
+
+    パッチ内の全フレームが有効な場合だけ、そのパッチを有効とする。
+    末尾の不完全なパッチは除き、入力全体が1パッチに満たない場合は無効な1パッチを返す。
+    :func:`patch_sequence_with_mask` は有効なフレームが1つでもあればパッチを残すため、
+    同じ参照音声から得られる話者条件が v4 系の学習時と変わってしまう。
+
+    Args:
+        seq (torch.Tensor): 参照音声の潜在表現 (B, S, D)
+        mask (torch.Tensor): 有効なフレームを示すマスク (B, S)
+        patch_size (int): 1パッチに含めるフレーム数
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: パッチ列 (B, P, D * patch_size) とマスク (B, P)
+    """
+
+    if seq.ndim != 3 or mask.ndim != 2 or seq.shape[:2] != mask.shape:
+        raise ValueError(
+            f"Expected seq=(B,S,D) and mask=(B,S), got seq={tuple(seq.shape)} mask={tuple(mask.shape)}"
+        )
+    if patch_size < 1:
+        raise ValueError("patch_size must be positive")
+    bsz, seq_len, dim = seq.shape
+    # A serialized speaker embedding has no mask. Omit trailing partial patches.
+    usable = seq_len // patch_size * patch_size
+    if usable:
+        seq, mask = seq[:, :usable], mask[:, :usable]
+    else:
+        seq = F.pad(seq, (0, 0, 0, patch_size - seq_len))
+        mask = F.pad(mask, (0, patch_size - seq_len))
+    return (
+        seq.reshape(bsz, -1, dim * patch_size),
+        mask.reshape(bsz, -1, patch_size).all(dim=-1),
     )
 
 
