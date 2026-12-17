@@ -28,9 +28,8 @@ def run_validation(
     Duration Predictor is evaluated and the condition-group metrics in ``duration_only``
     mode. Batch means are weighted by batch size.
 
-    The pass draws timesteps, noise and condition dropout from the same global generator
-    as training, so it advances the random stream of the run. The model is returned to
-    training mode if it was in it.
+    Speaker Inversion can resume with a different validation interval, so validation
+    must leave its training RNG unchanged. Other modes share the training RNG.
     """
     was_training = model.training
     model.eval()
@@ -46,7 +45,13 @@ def run_validation(
         dtype=torch.float64,
     )
 
-    with torch.no_grad():
+    with (
+        torch.no_grad(),
+        torch.random.fork_rng(
+            devices=[ctx.device] if ctx.device.type == "cuda" else [],
+            enabled=ctx.train_cfg.speaker_inversion_enabled,
+        ),
+    ):
         for batch in loader:
             out = training_step(model, batch, ctx, validation=True)
             weight = float(out.batch["num_frames"].shape[0])

@@ -38,6 +38,10 @@ from irodori_tts.training.model_setup import (
     restore_resume_state,
     write_initialization_audit,
 )
+from irodori_tts.training.speaker_inversion_resume import (
+    build_speaker_inversion_resume_contract,
+    validate_speaker_inversion_resume_contract,
+)
 from irodori_tts.training.text_assets import load_text_tokenizer
 
 
@@ -105,6 +109,12 @@ def run_training(
     model_cfg = run.model_cfg
     configure_tf32(train_cfg, device, is_main_process=is_main_process)
     base = load_run_base(run)
+    speaker_inversion_resume_contract = None
+    if train_cfg.speaker_inversion_enabled and run.resume is not None:
+        # Validate before overwriting the saved configuration.
+        speaker_inversion_resume_contract = validate_speaker_inversion_resume_contract(
+            run.resume.payload, train_cfg=train_cfg, world_size=dist_ctx.world_size
+        )
 
     output_dir = Path(train_cfg.output_dir)
     if is_main_process:
@@ -123,6 +133,10 @@ def run_training(
     # 2. Data.
     tokenizer = load_text_tokenizer(run, base, dist_ctx)
     data = build_training_data(model_cfg, train_cfg, tokenizer, dist_ctx)
+    if train_cfg.speaker_inversion_enabled and run.resume is None:
+        speaker_inversion_resume_contract = build_speaker_inversion_resume_contract(
+            train_cfg, world_size=dist_ctx.world_size
+        )
     retention = CheckpointRetention(
         output_dir,
         train_cfg,
@@ -180,6 +194,7 @@ def run_training(
             if train_config_uses_lora(train_cfg)
             else None
         ),
+        speaker_inversion_resume_contract=speaker_inversion_resume_contract,
     ).train()
 
 

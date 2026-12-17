@@ -36,7 +36,11 @@ from irodori_tts.optim import (
     current_lr,
     current_pretrained_text_encoder_lr,
 )
-from irodori_tts.speaker_inversion import SPEAKER_EMBEDDING_KEY, load_speaker_inversion_payload
+from irodori_tts.speaker_inversion import (
+    SPEAKER_EMBEDDING_KEY,
+    SpeakerInversionEmbedding,
+    load_speaker_inversion_payload,
+)
 from irodori_tts.tokenizer import PretrainedTextTokenizer
 from irodori_tts.training.checkpoint_init import (
     RunBase,
@@ -48,6 +52,11 @@ from irodori_tts.training.cli import ResumeCheckpoint, RunConfig
 from irodori_tts.training.data import TrainingData, select_dataloader_state_for_rank
 from irodori_tts.training.distributed import DistributedContext
 from irodori_tts.training.freezing import apply_train_mode_freeze
+from irodori_tts.training.speaker_inversion_resume import (
+    SPEAKER_INVERSION_MODULE_STATE_KEY,
+    restore_rng_state,
+    select_rng_state_for_rank,
+)
 
 
 @dataclass
@@ -143,7 +152,8 @@ def _initialize_weights(
         train_cfg.train_mode == "rf" and not uses_lora and not train_cfg.speaker_inversion_enabled
     )
     if run.resume is not None:
-        if not uses_lora:
+        # Full training restores the weights together with the optimizer.
+        if not uses_lora and not train_cfg.speaker_inversion_enabled:
             return raw_model, None
         base_init = run.resume.base_init
         if run.init_checkpoint is not None and base is not None:
@@ -157,6 +167,9 @@ def _initialize_weights(
             allow_new_tokens=allow_new_tokens,
             preloaded_checkpoint=preloaded,
         )
+        # Restore the embedding after registering it on the model.
+        if not uses_lora:
+            return raw_model, base_init
         return load_lora_adapter(raw_model, run.resume.path, is_trainable=True), base_init
 
     base_init = None
@@ -467,7 +480,15 @@ def restore_resume_state(
     current_length_repeat = train_cfg.length_repeat or []
     if saved_length_repeat != current_length_repeat:
         raise ValueError("Resume objective mismatch: length_repeat")
-    if not train_config_uses_lora(train_cfg):
+    if train_cfg.speaker_inversion_enabled:
+        speaker_inversion = getattr(training_model.raw_model, "speaker_inversion", None)
+        module_state = payload.get(SPEAKER_INVERSION_MODULE_STATE_KEY)
+        if not isinstance(speaker_inversion, SpeakerInversionEmbedding) or not isinstance(
+            module_state, dict
+        ):
+            raise ValueError("Speaker Inversion resume requires its saved embedding module state.")
+        speaker_inversion.load_state_dict(module_state)
+    elif not train_config_uses_lora(train_cfg):
         training_model.raw_model.load_state_dict(payload["model"])
     optimizer.load_state_dict(payload["optimizer"])
     position = ResumePosition(step=int(payload["step"]))
@@ -499,6 +520,15 @@ def restore_resume_state(
         position.loader_state_restored = True
         if isinstance(runtime_state, dict):
             position.epoch_step = int(runtime_state.get("epoch_step", 0))
+    if train_cfg.speaker_inversion_enabled:
+        rng_state = select_rng_state_for_rank(
+            payload,
+            distributed=dist_ctx.distributed,
+            rank=dist_ctx.rank,
+            world_size=dist_ctx.world_size,
+        )
+        if rng_state is not None:
+            restore_rng_state(rng_state)
     if dist_ctx.is_main_process:
         print(f"Resumed from step={position.step}")
         if dataloader_state is None:

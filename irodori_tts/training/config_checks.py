@@ -360,17 +360,14 @@ def _check_v4(run: RunConfig) -> None:
 
 def _check_speaker_inversion(run: RunConfig) -> None:
     train_cfg = run.train_cfg
-    if run.init_checkpoint is None:
+    if run.init_checkpoint is None and run.resume is None:
         raise ValueError(
-            "speaker_inversion_enabled=True requires --init-checkpoint so the frozen "
-            "base TTS model is initialized from trained weights."
+            "speaker_inversion_enabled=True requires --init-checkpoint for a new run, so the "
+            "frozen base TTS model is initialized from trained weights, or --resume with the "
+            ".speaker.trainer.pt resume state of an interrupted run."
         )
-    if run.resume is not None:
-        raise ValueError(
-            "speaker_inversion_enabled=True saves embedding-only checkpoints; "
-            "--resume full trainer state is not supported. Use "
-            "speaker_inversion_init_embedding to continue from a saved embedding."
-        )
+    if run.resume is not None and run.resume.base_init is None:
+        raise ValueError("Speaker Inversion resume state is missing its base_init record.")
     if train_config_uses_lora(train_cfg):
         raise ValueError("speaker_inversion_enabled=True does not support LoRA training.")
     if train_cfg.train_mode != "rf":

@@ -45,6 +45,7 @@ from irodori_tts.training.reporting import (
     window_sampling_metrics,
     window_sampling_totals,
 )
+from irodori_tts.training.speaker_inversion_resume import collect_rng_state
 from irodori_tts.training.step import StepContext, StepOutput, training_step
 from irodori_tts.training.validation import run_validation
 
@@ -130,9 +131,16 @@ class Trainer:
         progress: TrainProgress,
         wandb_run=None,
         lora_metadata: dict[str, Any] | None = None,
+        speaker_inversion_resume_contract: dict[str, Any] | None = None,
     ) -> None:
+        """``lora_metadata`` is written beside every LoRA checkpoint
+        (``checkpoints.build_lora_metadata``); ``speaker_inversion_resume_contract`` is
+        stored in every Speaker Inversion resume state."""
         self.model_cfg = model_cfg
+
         self.lora_metadata = lora_metadata
+
+        self.speaker_inversion_resume_contract = speaker_inversion_resume_contract
         self.train_cfg = train_cfg
         self.raw_model = training_model.raw_model
         self.model = training_model.model
@@ -186,6 +194,8 @@ class Trainer:
         )
         self._cumulative_target_frames = torch.zeros((), device=device, dtype=torch.float64)
         self._cumulative_target_frames.fill_(start.cumulative_target_frames)
+        # Per-rank RNG states collected alongside the loader position.
+        self._rng_state: dict[str, Any] | None = None
 
     @property
     def _validation_enabled(self) -> bool:
@@ -321,9 +331,16 @@ class Trainer:
         if self.wandb_run is not None:
             self.wandb_run.log(train_wandb_metrics(report, sampling_metrics, ctx), step=self.step)
 
-    def _resume_state(self) -> tuple[dict, dict]:
-        """Loader position and loop counters for a checkpoint. Collective with DDP: every
-        rank must call it, whether or not it writes the checkpoint."""
+    def _resume_state(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Loader position and loop counters for a checkpoint, and with Speaker Inversion the
+        random state of every rank. Collective with DDP: every rank must call it, whether or
+        not it writes the checkpoint."""
+        if self.train_cfg.speaker_inversion_enabled:
+            self._rng_state = collect_rng_state(
+                distributed=self.dist_ctx.distributed,
+                rank=self.dist_ctx.rank,
+                world_size=self.dist_ctx.world_size,
+            )
         dataloader_state = collect_dataloader_state(
             self.train_batches,
             distributed=self.dist_ctx.distributed,
@@ -351,6 +368,8 @@ class Trainer:
             dataloader_state=dataloader_state,
             runtime_state=runtime_state,
             lora_metadata=self.lora_metadata,
+            rng_state=self._rng_state,
+            speaker_inversion_resume_contract=self.speaker_inversion_resume_contract,
         )
 
     def _save_periodic_checkpoint(self) -> None:

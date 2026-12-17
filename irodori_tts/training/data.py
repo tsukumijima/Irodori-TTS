@@ -12,7 +12,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader as TorchDataLoader
 from torch.utils.data import DistributedSampler, Sampler
 from torchdata.stateful_dataloader import StatefulDataLoader
-from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
+from torchdata.stateful_dataloader.sampler import RandomSampler, StatefulDistributedSampler
 
 from irodori_tts.codec import FRAMES_PER_SECOND
 from irodori_tts.config import AnyModelConfig, TrainConfig, V4ModelConfig
@@ -472,7 +472,6 @@ def build_training_data(
     )
 
     train_sampler = None
-    train_loader_generator = None
     if train_cfg.length_bucket_enabled:
         train_sampler = _build_length_grouped_sampler(
             train_dataset, train_cfg, dist_ctx, drop_last=drop_last
@@ -486,9 +485,17 @@ def build_training_data(
             seed=train_cfg.seed,
             drop_last=drop_last,
         )
-    elif train_sampler is None:
-        train_loader_generator = torch.Generator()
-        train_loader_generator.manual_seed(int(train_cfg.seed))
+
+    # Grouped and distributed training draw worker seeds from the global CPU stream.
+    # Speaker Inversion needs a separate stream when recreating the iterator on resume.
+    sampler = train_sampler
+    train_loader_generator = None
+    if train_sampler is None or train_cfg.speaker_inversion_enabled:
+        train_loader_generator = torch.Generator().manual_seed(train_cfg.seed + dist_ctx.rank)
+        # Restoring a single-process iterator rewinds its shuffle RNG. Sharing it with
+        # the loader's base seed would change the permutation of the next epoch.
+        if train_cfg.speaker_inversion_enabled and sampler is None and train_cfg.num_workers == 0:
+            sampler = RandomSampler(train_dataset, generator=train_loader_generator.clone_state())
 
     dataloader_common_kwargs = {
         "batch_size": train_cfg.batch_size,
@@ -507,8 +514,8 @@ def build_training_data(
         print("warning: dataloader_cuda_prefetch=True is ignored because device is not CUDA.")
     loader = StatefulDataLoader(
         dataset=train_dataset,
-        shuffle=(train_sampler is None),
-        sampler=train_sampler,
+        shuffle=(sampler is None),
+        sampler=sampler,
         drop_last=drop_last,
         generator=train_loader_generator,
         # The position must be exact at every step: a checkpoint can be taken at any one.

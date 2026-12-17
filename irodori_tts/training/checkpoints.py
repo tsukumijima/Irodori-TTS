@@ -4,7 +4,9 @@ A run saves one of three forms, chosen by the config:
 
 - full training: one ``.pt`` file with model, optimizer and scheduler state;
 - LoRA: an adapter directory (PEFT files, config, trainer state);
-- Speaker Inversion: the learned embedding alone, as ``.speaker.safetensors``.
+- Speaker Inversion: the learned embedding, as ``.speaker.safetensors``, with the state that
+  ``--resume`` continues from in a ``.speaker.trainer.pt`` file beside it (see
+  :mod:`irodori_tts.training.speaker_inversion_resume`).
 """
 
 from __future__ import annotations
@@ -28,9 +30,19 @@ from irodori_tts.lora import (
     train_config_uses_lora,
 )
 from irodori_tts.speaker_inversion import (
+    SPEAKER_EMBEDDING_KEY,
     SPEAKER_INVERSION_SAFETENSORS_SUFFIX,
+    SpeakerInversionEmbedding,
     save_speaker_inversion_checkpoint,
+    speaker_inversion_state_dict,
 )
+from irodori_tts.training.speaker_inversion_resume import (
+    RNG_STATE_KEY,
+    SPEAKER_INVERSION_MODULE_STATE_KEY,
+    SPEAKER_INVERSION_RESUME_CONTRACT_KEY,
+    speaker_inversion_trainer_state_path,
+)
+
 
 CHECKPOINT_STEP_RE = re.compile(
     rf"^checkpoint_(\d+)(?:\.pt|{re.escape(SPEAKER_INVERSION_SAFETENSORS_SUFFIX)})?$"
@@ -100,16 +112,53 @@ def save_checkpoint(
     dataloader_state: dict[str, Any] | None = None,
     runtime_state: dict[str, Any] | None = None,
     lora_metadata: dict[str, Any] | None = None,
+    rng_state: dict[str, Any] | None = None,
+    speaker_inversion_resume_contract: dict[str, Any] | None = None,
 ) -> None:
     """Write a checkpoint in the form the config asks for (see the module docstring).
 
-    ``base_init`` records the base checkpoint of a LoRA run, ``dataloader_state`` and
-    ``runtime_state`` the position in the data for ``--resume``. A Speaker Inversion
-    checkpoint holds the embedding only and cannot be resumed.
+    ``base_init`` records the base checkpoint of a LoRA or Speaker Inversion run,
+    ``dataloader_state`` and ``runtime_state`` the position in the data for ``--resume``.
+    A LoRA checkpoint writes ``lora_metadata`` (:func:`build_lora_metadata`) beside the
+    adapter. A Speaker Inversion checkpoint also writes its resume state, with the random
+    state of every rank (``rng_state``) and the conditions under which it may be resumed
+    (``speaker_inversion_resume_contract``).
     """
     path = Path(path)
     if train_cfg.speaker_inversion_enabled:
+        if speaker_inversion_resume_contract is None or rng_state is None:
+            raise ValueError(
+                "Speaker Inversion checkpoints require the random state and the exact-resume "
+                "contract."
+            )
         save_speaker_inversion_checkpoint(path, model=model)
+        speaker_inversion_module = getattr(model, "speaker_inversion", None)
+        if not isinstance(speaker_inversion_module, SpeakerInversionEmbedding):
+            raise RuntimeError("Speaker Inversion checkpoint requires an enabled embedding module.")
+        # Keep optimizer and loader state out of the portable inference embedding.
+        trainer_state_path = speaker_inversion_trainer_state_path(path)
+        temporary_trainer_state_path = trainer_state_path.with_name(
+            f".{trainer_state_path.name}.tmp"
+        )
+        torch.save(
+            {
+                "step": step,
+                SPEAKER_EMBEDDING_KEY: speaker_inversion_state_dict(model)[SPEAKER_EMBEDDING_KEY],
+                SPEAKER_INVERSION_MODULE_STATE_KEY: speaker_inversion_module.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": None if scheduler is None else scheduler.state_dict(),
+                "model_config": asdict(model_cfg),
+                "train_config": asdict(train_cfg),
+                "base_init": base_init,
+                DATALOADER_STATE_KEY: dataloader_state,
+                RUNTIME_STATE_KEY: runtime_state,
+                RNG_STATE_KEY: rng_state,
+                SPEAKER_INVERSION_RESUME_CONTRACT_KEY: speaker_inversion_resume_contract,
+            },
+            temporary_trainer_state_path,
+        )
+        # A partial write must never become a resume candidate.
+        temporary_trainer_state_path.replace(trainer_state_path)
         return
 
     if train_config_uses_lora(train_cfg):
@@ -195,7 +244,10 @@ def _safe_unlink(path: Path) -> None:
         else:
             path.unlink()
     except FileNotFoundError:
-        return
+        pass
+    # Retain the embedding and its trainer state as a pair.
+    if path.name.endswith(SPEAKER_INVERSION_SAFETENSORS_SUFFIX):
+        speaker_inversion_trainer_state_path(path).unlink(missing_ok=True)
 
 
 def list_periodic_checkpoints(output_dir: Path) -> list[tuple[int, Path]]:

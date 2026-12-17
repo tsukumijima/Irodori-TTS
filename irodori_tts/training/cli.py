@@ -37,6 +37,12 @@ from irodori_tts.lora import (
 
 TRAIN_MODES = {"rf", "duration_only", "meanflow_distill"}
 WANDB_MODES = {"online", "offline", "disabled"}
+# Settings restored from a Speaker Inversion training checkpoint.
+SPEAKER_INVERSION_RESUME_FIELDS = (
+    "speaker_inversion_enabled",
+    "speaker_inversion_tokens",
+    "speaker_inversion_init_std",
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,7 +69,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--resume",
         default=None,
-        help="Resume full training state from a training checkpoint (.pt or LoRA checkpoint dir).",
+        help=(
+            "Resume full training state from a training checkpoint (.pt, LoRA checkpoint dir, "
+            "or the .speaker.trainer.pt resume state of a Speaker Inversion run)."
+        ),
     )
     parser.add_argument(
         "--init-checkpoint",
@@ -472,7 +481,7 @@ def load_run_config(args: argparse.Namespace, *, is_main_process: bool) -> RunCo
     resume = None
     if args.resume is not None:
         resume = _read_resume_checkpoint(Path(args.resume).expanduser())
-        train_cfg = _restore_resume_lora_config(
+        train_cfg = _restore_resume_config(
             train_cfg,
             resume_train_cfg=resume.train_config,
             args=args,
@@ -490,19 +499,33 @@ def load_run_config(args: argparse.Namespace, *, is_main_process: bool) -> RunCo
     )
 
 
-def _restore_resume_lora_config(
+def _restore_resume_config(
     train_cfg: TrainConfig,
     *,
     resume_train_cfg: dict[str, Any],
     args: argparse.Namespace,
     exp_cfg: dict[str, Any],
 ) -> TrainConfig:
+    """
+    チェックポイントから LoRA と Speaker Inversion の学習設定を引き継ぐ。
+    設定ファイルやコマンドラインで明示した値が保存時の値と異なる場合はエラーにする。
+
+    Args:
+        train_cfg (TrainConfig): 設定ファイルとコマンドラインから作った学習設定
+        resume_train_cfg (dict): 再開するチェックポイントの学習設定
+        args (argparse.Namespace): コマンドラインの引数
+        exp_cfg (dict): 設定ファイルの内容
+
+    Returns:
+        TrainConfig: チェックポイントの設定を引き継いだ学習設定
+    """
+
     train_overrides = exp_cfg.get("train", {})
     if not isinstance(train_overrides, dict):
         train_overrides = {}
 
     updates: dict[str, object] = {}
-    for field in LORA_TRAIN_CONFIG_FIELDS:
+    for field in (*LORA_TRAIN_CONFIG_FIELDS, *SPEAKER_INVERSION_RESUME_FIELDS):
         if field not in resume_train_cfg:
             continue
         explicit = getattr(args, field) is not None or field in train_overrides

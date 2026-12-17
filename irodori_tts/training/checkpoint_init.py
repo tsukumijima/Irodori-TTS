@@ -1,7 +1,8 @@
 """The starting weights of a run: where they come from and how a new model gets them.
 
 A new run starts from pretrained text backbones alone, or from a base checkpoint: the file
-given with ``--init-checkpoint``, or the base that a resumed LoRA adapter recorded.
+given with ``--init-checkpoint``, or the base that a resumed LoRA adapter or Speaker Inversion
+run recorded.
 
 A run of a v4.1 model config starts from v4.1 weights under their own names; v4.1 weights
 can also initialize a v5 model for RF training (see :mod:`irodori_tts.initialization`).
@@ -52,7 +53,7 @@ def run_base_path(run: RunConfig) -> Path | None:
         return normalize_checkpoint_path(run.init_checkpoint)
     if run.resume is None:
         return None
-    if train_config_uses_lora(run.train_cfg):
+    if train_config_uses_lora(run.train_cfg) or run.train_cfg.speaker_inversion_enabled:
         base_init = run.resume.base_init or {}
         checkpoint_path = base_init.get("checkpoint_path")
         if base_init.get("mode") == "checkpoint" and isinstance(checkpoint_path, str):
