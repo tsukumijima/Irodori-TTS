@@ -538,6 +538,7 @@ class CommandLineEndToEndTests(unittest.TestCase):
                 root / "merged/model.safetensors"
             )
             self.assertEqual(merged_config["text_special_tokens"], list(SCOPED_ANNOTATION_TOKENS))
+            assert inference_config is not None
             self.assertEqual(inference_config["sampling"]["max_clip_frames"], 120)
             self.assertNotIn("max_target_frames", inference_config["sampling"])
 

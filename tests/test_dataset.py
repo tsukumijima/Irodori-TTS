@@ -194,7 +194,8 @@ class DatasetTests(unittest.TestCase):
             try:
                 for epoch in (0, 1, 2):
                     data.epoch = epoch
-                    actual = list(loader)[0]
+                    batches = list(loader)
+                    actual = batches[0]
                     expected = collator([data[0]])
                     torch.testing.assert_close(actual["latent"], expected["latent"])
                     self.assertEqual(
@@ -204,7 +205,9 @@ class DatasetTests(unittest.TestCase):
                     starts.append(int(actual["target_start"][0]))
                 self.assertGreater(len(set(starts)), 1)
             finally:
-                loader._iterator._shutdown_workers()
+                iterator = loader._iterator
+                if iterator is not None:
+                    iterator._shutdown_workers()
 
 
 class RepeatAndTagDropoutTests(unittest.TestCase):
@@ -242,6 +245,7 @@ class RepeatAndTagDropoutTests(unittest.TestCase):
             data = LatentTextDataset(path, 4, sampling=sampling, length_repeat=rules)
             self.assertEqual((len(plain), len(data), data.num_samples), (3, 7, 3))
             self.assertEqual(data.length_repeat_counts, {1: 1, 2: 1, 4: 1})
+            assert data.read_sample is not None and data.read_replica is not None
             self.assertEqual(data.read_sample.tolist(), [0, 1, 1, 2, 2, 2, 2])
             self.assertEqual(data.read_replica.tolist(), [0, 0, 1, 0, 1, 2, 3])
             self.assertEqual(

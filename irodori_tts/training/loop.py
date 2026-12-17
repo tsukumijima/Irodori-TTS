@@ -6,6 +6,7 @@ import json
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -230,7 +231,7 @@ class Trainer:
             self._validate("valid final step")
         self._save_final_checkpoint()
 
-    def _micro_step(self, batch: dict) -> bool:
+    def _micro_step(self, batch: dict[str, Any]) -> bool:
         """Forward and backward of one micro-batch. Returns whether it completes the
         accumulation of an optimizer step."""
         self._micro_steps += 1

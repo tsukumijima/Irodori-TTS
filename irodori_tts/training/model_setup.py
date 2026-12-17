@@ -14,6 +14,7 @@ import json
 import os
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import torch
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -60,7 +61,7 @@ class TrainingModel:
     # Frozen RF teacher of MeanFlow distillation.
     teacher: TextToLatentRFDiT | None
     # Base checkpoint of the run, as recorded in LoRA checkpoints.
-    base_init: dict | None
+    base_init: dict[str, Any] | None
 
 
 @dataclass
@@ -127,7 +128,7 @@ def _initialize_weights(
     base: RunBase | None,
     *,
     is_main_process: bool,
-) -> tuple[torch.nn.Module, dict | None]:
+) -> tuple[torch.nn.Module, dict[str, Any] | None]:
     """Give the new model its starting weights and wrap it for LoRA.
 
     Returns the model (the PEFT wrapper with LoRA) and the ``base_init`` record. A resumed
@@ -144,7 +145,7 @@ def _initialize_weights(
         if not uses_lora:
             return raw_model, None
         base_init = run.resume.base_init
-        if run.init_checkpoint is not None:
+        if run.init_checkpoint is not None and base is not None:
             # The base checkpoint has moved since the adapter was saved.
             base_init = {"mode": "checkpoint", "checkpoint_path": str(base.path)}
         apply_base_initialization(
@@ -158,7 +159,7 @@ def _initialize_weights(
         return load_lora_adapter(raw_model, run.resume.path, is_trainable=True), base_init
 
     base_init = None
-    if run.init_checkpoint is not None:
+    if run.init_checkpoint is not None and base is not None:
         base_init = {"mode": "checkpoint", "checkpoint_path": str(base.path)}
     apply_base_initialization(
         raw_model,

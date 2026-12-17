@@ -139,7 +139,9 @@ def read_safetensors_metadata(path: str | Path) -> dict[str, str]:
         return dict(handle.metadata() or {})
 
 
-def _parse_json_object(raw: str | None, *, field: str, path: Path, required: bool) -> dict | None:
+def _parse_json_object(
+    raw: str | None, *, field: str, path: Path, required: bool
+) -> dict[str, Any] | None:
     if raw is None:
         if required:
             raise ValueError(f"Missing required metadata field '{field}' in checkpoint: {path}")
@@ -161,7 +163,7 @@ def _positive_finite(value: object) -> float | None:
     return number if math.isfinite(number) and number > 0.0 else None
 
 
-def split_export_config(flat_config: dict) -> tuple[dict, dict]:
+def split_export_config(flat_config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Split the config header of an exported checkpoint into the model config and the
     inference settings as stored (see :func:`read_inference_config`)."""
     model_config = {k: v for k, v in flat_config.items() if k not in INFERENCE_CONFIG_KEYS}
@@ -169,7 +171,9 @@ def split_export_config(flat_config: dict) -> tuple[dict, dict]:
     return model_config, inference_config
 
 
-def read_inference_config(config: dict, *, section: str = "train_config") -> dict[str, Any]:
+def read_inference_config(
+    config: dict[str, Any], *, section: str = "train_config"
+) -> dict[str, Any]:
     """The :data:`INFERENCE_CONFIG_KEYS` that ``config`` holds, validated. ``config`` is the
     training config of a training checkpoint or the inference settings of an exported one;
     ``section`` is the name it has in error messages.
@@ -205,7 +209,9 @@ def read_inference_config(config: dict, *, section: str = "train_config") -> dic
     return inference_config
 
 
-def read_export_header(path: str | Path) -> tuple[dict[str, str], dict, dict | None]:
+def read_export_header(
+    path: str | Path,
+) -> tuple[dict[str, str], dict[str, Any], dict[str, Any] | None]:
     """The header of an exported checkpoint, without its weights: ``(metadata, flat config,
     text encoder config)``. The flat config holds the model config fields and the inference
     settings side by side (see :func:`split_export_config`)."""
@@ -226,7 +232,7 @@ def read_export_header(path: str | Path) -> tuple[dict[str, str], dict, dict | N
 def load_safetensors_state(path: str | Path) -> dict[str, torch.Tensor]:
     """The tensors of a safetensors file, on the CPU."""
     state = load_safetensors_file(str(path), device="cpu")
-    if not isinstance(state, dict) or not state:
+    if not state:
         raise ValueError(f"Safetensors checkpoint has no model weights: {path}")
     return state
 
@@ -277,7 +283,9 @@ def build_model(checkpoint: LoadedCheckpoint) -> TextToLatentRFDiT:
 # ----------------------------------------------------------------- settings for inference
 
 
-def build_export_config(model_cfg: ModelConfig, train_config: dict | None) -> dict[str, Any]:
+def build_export_config(
+    model_cfg: ModelConfig, train_config: dict[str, Any] | None
+) -> dict[str, Any]:
     """The flat config an exported checkpoint stores: every model config field, followed by
     the inference settings of the training config (:func:`read_inference_config`)."""
     return {**asdict(model_cfg), **read_inference_config(train_config or {})}
@@ -314,7 +322,7 @@ class InferenceDefaults:
     min_frames: int
 
     @classmethod
-    def from_train_config(cls, train_config: dict | None) -> InferenceDefaults:
+    def from_train_config(cls, train_config: dict[str, Any] | None) -> InferenceDefaults:
         """Read them from the ``train_config`` of a :class:`LoadedCheckpoint`; whatever it
         does not hold falls back to the training default."""
         config = train_config or {}
@@ -520,17 +528,17 @@ def unsupported_model_config_error(expected: str, detail: str) -> ValueError:
     )
 
 
-def is_v5_model_config(raw: dict) -> bool:
+def is_v5_model_config(raw: dict[str, Any]) -> bool:
     """Whether ``raw`` has the key set of a v5 model config."""
     return "prefix_dim" in raw and set(raw) <= _V5_FIELDS
 
 
-def non_v5_keys_note(raw: dict) -> str:
+def non_v5_keys_note(raw: dict[str, Any]) -> str:
     """The detail of :func:`unsupported_model_config_error` that names the foreign keys."""
     return f"Keys that are not v5 model config fields: {sorted(set(raw) - _V5_FIELDS)}"
 
 
-def read_v5_model_config(raw: dict, *, section: str = "model_config") -> ModelConfig:
+def read_v5_model_config(raw: dict[str, Any], *, section: str = "model_config") -> ModelConfig:
     """Parse the model config of a v5 checkpoint; value types are checked like those of a
     YAML config. ``section`` is the name the config has in error messages."""
     if not is_v5_model_config(raw):

@@ -308,7 +308,7 @@ class PretrainedConditionProjector(nn.Module):
             nn.init.xavier_uniform_(self.projector.weight)
         nn.init.zeros_(self.projector.bias)
 
-        hidden_dim = max(1, int(round(output_dim * float(hidden_ratio))))
+        hidden_dim = max(1, round(output_dim * float(hidden_ratio)))
         self.residual_norm = RMSNorm(backbone_dim, eps=norm_eps)
         self.residual_up = nn.Linear(backbone_dim, hidden_dim, bias=True)
         self.residual_down = nn.Linear(hidden_dim, output_dim, bias=True)

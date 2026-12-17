@@ -30,6 +30,8 @@ def find_run_tokenizer_dir(run: RunConfig, base: RunBase | None) -> Path | None:
     encoder config stored in it.
     """
     if run.train_cfg.train_mode == "meanflow_distill":
+        if base is None:
+            raise ValueError("MeanFlow distillation requires the teacher checkpoint.")
         tokenizer_dir = find_bundled_tokenizer(base.path, search_parent_dir=True)
         if tokenizer_dir is not None and base.checkpoint.text_encoder_config is None:
             raise ValueError(
@@ -65,11 +67,11 @@ def load_text_tokenizer(
             model_cfg, tokenizer_dir=tokenizer_dir, local_files_only=local_files_only
         )
 
-    if dist_ctx.is_main_process:
-        tokenizer = load(False)
+    # Only rank zero populates the cache.
+    tokenizer = load(False) if dist_ctx.is_main_process else None
     if dist_ctx.distributed:
         dist.barrier()
-    if not dist_ctx.is_main_process:
+    if tokenizer is None:
         tokenizer = load(True)
     if dist_ctx.distributed:
         dist.barrier()

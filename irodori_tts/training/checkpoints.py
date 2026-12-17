@@ -15,6 +15,7 @@ import shutil
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -50,9 +51,9 @@ def save_checkpoint(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
     *,
-    base_init: dict | None = None,
-    dataloader_state: dict | None = None,
-    runtime_state: dict | None = None,
+    base_init: dict[str, Any] | None = None,
+    dataloader_state: dict[str, Any] | None = None,
+    runtime_state: dict[str, Any] | None = None,
 ) -> None:
     """Write a checkpoint in the form the config asks for (see the module docstring).
 

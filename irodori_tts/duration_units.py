@@ -153,7 +153,7 @@ def build_duration_token_layout(
     num_pairs = 0 if scope_open_ids is None else int(scope_open_ids.numel())
     flat_index = (mask.reshape(-1).long().cumsum(0) - 1).reshape(batch_size, seq_len)
     sources = []
-    if num_pairs:
+    if num_pairs and scope_open_ids is not None and scope_close_ids is not None:
         open_ids = scope_open_ids.to(device=device)
         close_ids = scope_close_ids.to(device=device)
         for k in range(num_pairs):

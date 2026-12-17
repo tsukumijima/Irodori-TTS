@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -72,7 +73,7 @@ class StepOutput:
     fields are zero."""
 
     # The batch on the device, with the ``*_drop`` masks that were drawn for it.
-    batch: dict
+    batch: dict[str, Any]
     # What is optimized: ``rf_loss + duration_loss_weight * duration_loss``, or the
     # duration loss alone in ``duration_only`` mode.
     loss: torch.Tensor
@@ -88,7 +89,7 @@ class StepOutput:
 
 def training_step(
     model: torch.nn.Module,
-    batch: dict,
+    batch: dict[str, Any],
     ctx: StepContext,
     *,
     validation: bool = False,
@@ -175,7 +176,7 @@ def training_step(
         device=device,
         dtype=torch.float64,
     )
-    if ctx.predicts_duration:
+    if ctx.predicts_duration and duration_pred is not None:
         # The predictor works on log1p(frames); errors are reported in frames.
         duration_target = torch.log1p(num_frames.float())
         duration_loss_per_sample = F.huber_loss(

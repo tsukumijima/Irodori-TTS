@@ -8,6 +8,7 @@ The Duration Predictor columns appear when the step evaluates the predictor
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 
@@ -147,7 +148,7 @@ def validation_wandb_metrics(metrics: dict[str, float], ctx: StepContext) -> dic
     return out
 
 
-def window_sampling_totals(batch: dict) -> torch.Tensor:
+def window_sampling_totals(batch: dict[str, Any]) -> torch.Tensor:
     """Sums over the rows of one batch that describe the sampled training windows: clip
     frames, target frames, history (prefix) frames, rows with history, rows that generate
     the whole clip, rows."""

@@ -72,7 +72,8 @@ class ModelConfig:
 
     @property
     def text_special_tokens_resolved(self) -> tuple[str, ...]:
-        tokens = self.text_special_tokens
+        # YAML sequences are lists even when the model stores a tuple
+        tokens = typing.cast(object, self.text_special_tokens)
         if not isinstance(tokens, (list, tuple)) or any(
             not isinstance(t, str) or not t for t in tokens
         ):
@@ -277,7 +278,7 @@ class TrainConfig:
         )
 
 
-def save_json(path: str | Path, payload: dict) -> None:
+def save_json(path: str | Path, payload: dict[str, Any]) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -312,7 +313,7 @@ def load_config_yaml(path: str | Path) -> dict[str, Any]:
     return payload
 
 
-_TYPE_DESCRIPTIONS = {
+_TYPE_DESCRIPTIONS: dict[type, str] = {
     float: "a number",
     int: "an integer",
     bool: "true or false",
@@ -329,7 +330,9 @@ def _accepted_types(annotation: object) -> tuple[type, ...]:
         members = [_accepted_types(member) for member in typing.get_args(annotation)]
         return () if () in members else tuple(t for member in members for t in member)
     annotation = typing.get_origin(annotation) or annotation
-    return (annotation,) if annotation in _TYPE_DESCRIPTIONS else ()
+    if isinstance(annotation, type) and annotation in _TYPE_DESCRIPTIONS:
+        return (annotation,)
+    return ()
 
 
 def _has_type(value: object, expected: type) -> bool:
@@ -353,7 +356,7 @@ def check_config_value_types(target: type, values: dict[str, Any], section: str)
             raise ValueError(f"Config key '{section}.{f.name}' must be {expected}, got {value!r}.")
 
 
-def merge_dataclass_overrides[T](base: T, overrides: dict[str, Any] | None, section: str) -> T:
+def merge_dataclass_overrides[T](base: T, overrides: object, section: str) -> T:
     """
     Merge mapping overrides into a dataclass instance, validating keys and value types.
     """

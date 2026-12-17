@@ -167,6 +167,7 @@ class CheckpointFormatTests(unittest.TestCase):
         self.assertNotIn("sampling", saved)
         self.assertEqual(saved["train_config"]["sampling"], asdict(train_cfg.sampling))
         loaded = load_checkpoint(path)
+        assert loaded.train_config is not None
         self.assertEqual(loaded.train_config["sampling"], asdict(train_cfg.sampling))
         exported = build_export_config(ModelConfig(), loaded.train_config)
         self.assertEqual(exported["sampling"], asdict(train_cfg.sampling))

@@ -16,7 +16,12 @@ from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.text_normalization import SCOPED_ANNOTATION_TOKENS, strip_annotation_tags
 from irodori_tts.token_split import FORCE_SPLITS, SPLIT_TOKENIZER_REPO
 from irodori_tts.tokenizer import PretrainedTextTokenizer
-from tests.support import save_word_tokenizer, tiny_backbone_config, tiny_config
+from tests.support import (
+    save_word_tokenizer,
+    tiny_backbone_config,
+    tiny_config,
+    v5_duration_predictor,
+)
 
 
 # One token each in the released vocabulary, below the score threshold.
@@ -201,7 +206,7 @@ class RareTokenSplitTests(unittest.TestCase):
                     else:
                         parameter.normal_(std=0.02, generator=generator)
             model.out_proj.weight.normal_(std=0.1, generator=generator)
-        model.duration_predictor.set_bracket_codes(
+        v5_duration_predictor(model).set_bracket_codes(
             bracket_token_codes(self.plain.tokenizer, cfg.text_vocab_size_resolved)
         )
         seen = []
@@ -259,11 +264,11 @@ class RareTokenSplitTests(unittest.TestCase):
                 # Captions describe, they are not read: always the unchanged tokenizer.
                 self.assertEqual(
                     sampling["voice_ids"].tolist(),
-                    [ids(self.plain, "Voice: " + request.voice_caption)],
+                    [ids(self.plain, f"Voice: {request.voice_caption}")],
                 )
                 self.assertEqual(
                     sampling["style_ids"].tolist(),
-                    [ids(self.plain, "Style: " + request.style_caption)],
+                    [ids(self.plain, f"Style: {request.style_caption}")],
                 )
         self.assertGreater(len(ids(self.split, text)), len(ids(self.plain, text)))
 

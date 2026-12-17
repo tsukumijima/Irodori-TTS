@@ -29,6 +29,7 @@ from tests.support import (
     tiny_bracket_codes,
     tiny_config,
     tiny_model,
+    v5_duration_predictor,
 )
 
 
@@ -183,7 +184,7 @@ class PredictorTests(unittest.TestCase):
 
     def test_scope_rate_scales_enclosed_tokens(self):
         model = unit_model()
-        predictor = model.duration_predictor
+        predictor = v5_duration_predictor(model)
         row = ["<bos>", "a", "<slow>", "b", "c", "</slow>", "a"]
         b = duration_batch([row, row])
         _, before = token_frames(model, b)
@@ -194,7 +195,9 @@ class PredictorTests(unittest.TestCase):
         torch.testing.assert_close(after[:, [0, 1, 6]], before[:, [0, 1, 6]])
         torch.testing.assert_close(log_frames, torch.log1p(after.sum(1)))
         log_frames.sum().backward()
-        self.assertGreater(predictor.scope_rate_out_proj.bias.grad.abs().item(), 0)
+        gradient = predictor.scope_rate_out_proj.bias.grad
+        assert gradient is not None
+        self.assertGreater(gradient.abs().item(), 0)
 
     def test_duration_forward_and_unit_gradients(self):
         model = unit_model().train()
@@ -202,7 +205,9 @@ class PredictorTests(unittest.TestCase):
         out = model(batch=b, duration_only=True)
         self.assertEqual(tuple(out.shape), (2,))
         out.sum().backward()
-        self.assertGreater(model.duration_predictor.unit_out_proj.bias.grad.abs().item(), 0)
+        gradient = v5_duration_predictor(model).unit_out_proj.bias.grad
+        assert gradient is not None
+        self.assertGreater(gradient.abs().item(), 0)
 
     def test_empty_bracket_table_is_rejected(self):
         model = TextToLatentRFDiT(tiny_config(use_duration_predictor=True))
@@ -225,11 +230,11 @@ class PredictorTests(unittest.TestCase):
             reset_duration=True,
         )
         self.assertIn("duration_predictor.bracket_codes", audit["fresh"])
-        torch.testing.assert_close(model.duration_predictor.bracket_codes, codes())
+        torch.testing.assert_close(v5_duration_predictor(model).bracket_codes, codes())
         b = duration_batch([["<bos>", "a", "[", "x", "]", "<slow>", "b", "</slow>"], ["<bos>"]])
         with tempfile.TemporaryDirectory() as tmp:
             restored = roundtrip_checkpoint(model, Path(tmp) / "model.safetensors").eval()
-        torch.testing.assert_close(restored.duration_predictor.bracket_codes, codes())
+        torch.testing.assert_close(v5_duration_predictor(restored).bracket_codes, codes())
         torch.testing.assert_close(
             restored(batch=b, duration_only=True), model(batch=b, duration_only=True)
         )
@@ -244,7 +249,7 @@ class DurationConditionTests(unittest.TestCase):
         model = tiny_model(use_duration_predictor=True).eval()
         b = batch()
         c = model.encode_conditions(b)
-        head = model.duration_predictor
+        head = v5_duration_predictor(model)
         block = head.token_blocks[0]
         for projection in (block.voice_modulation, block.style_modulation):
             self.assertEqual(torch.count_nonzero(projection.weight).item(), 0)

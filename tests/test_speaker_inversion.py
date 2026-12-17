@@ -42,7 +42,9 @@ class SpeakerInversionTests(unittest.TestCase):
         y.square().mean().backward()
         self.assertIsNotNone(model.speaker_inversion.embedding.grad)
         self.assertTrue(torch.isfinite(model.speaker_inversion.embedding.grad).all())
-        self.assertGreater(model.speaker_inversion.embedding.grad.abs().max().item(), 0)
+        gradient = model.speaker_inversion.embedding.grad
+        assert gradient is not None
+        self.assertGreater(gradient.abs().max().item(), 0)
         self.assertTrue(
             all(
                 p.grad is None

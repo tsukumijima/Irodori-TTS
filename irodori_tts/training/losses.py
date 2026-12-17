@@ -7,6 +7,7 @@ The Duration Predictor loss is a Huber loss computed where its metrics are, in
 from __future__ import annotations
 
 from contextlib import nullcontext
+from typing import Any
 
 import torch
 
@@ -46,7 +47,7 @@ def compute_meanflow_distillation_loss(
     train_cfg: TrainConfig,
     x0: torch.Tensor,
     latent_mask: torch.Tensor,
-    batch: dict,
+    batch: dict[str, Any],
     use_bf16: bool,
 ) -> torch.Tensor:
     """MeanFlow distillation loss of one batch.
@@ -87,10 +88,12 @@ def compute_meanflow_distillation_loss(
             teacher_index = non_anchor_index.to(device=teacher_device)
             untagged_tokens = None
             if train_cfg.meanflow_needs_untagged_text:
-                if "untagged_ids" in teacher_batch:
+                untagged_ids = teacher_batch.get("untagged_ids")
+                untagged_mask = teacher_batch.get("untagged_mask")
+                if untagged_ids is not None and untagged_mask is not None:
                     untagged_tokens = (
-                        teacher_batch["untagged_ids"].index_select(0, teacher_index),
-                        teacher_batch["untagged_mask"].index_select(0, teacher_index),
+                        untagged_ids.index_select(0, teacher_index),
+                        untagged_mask.index_select(0, teacher_index),
                     )
                 elif train_cfg.meanflow_cfg_tag_scale != train_cfg.meanflow_cfg_text_scale:
                     raise ValueError(

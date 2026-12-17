@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, cast
 
 import torch
 
@@ -156,7 +157,12 @@ def resolve_special_token_init(
         if names is None:
             sources.append(None)
             continue
-        if not isinstance(names, list) or not names or any(not isinstance(n, str) for n in names):
+
+        if (
+            not isinstance(cast(object, names), list)
+            or not names
+            or any(not isinstance(n, str) for n in cast(list[object], names))
+        ):
             raise ValueError(f"special_token_init[{token!r}] must be a nonempty list of tokens")
         ids = []
         for name in names:
@@ -175,7 +181,7 @@ def apply_base_initialization(
     raw_model: torch.nn.Module,
     *,
     model_cfg: ModelConfig,
-    base_init: dict | None,
+    base_init: dict[str, Any] | None,
     is_main_process: bool,
     reset_duration: bool = False,
     allow_new_tokens: bool = False,
@@ -197,7 +203,7 @@ def apply_base_initialization(
     What was copied, created and discarded is left in ``raw_model.initialization_audit``.
     """
     mode = None if base_init is None else base_init.get("mode")
-    if mode is None:
+    if base_init is None or mode is None:
         if is_main_process:
             print(
                 "Using trainable pretrained text encoder with "

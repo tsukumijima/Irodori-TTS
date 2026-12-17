@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import fields
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -120,11 +121,11 @@ _V41_KEYS = (
 )
 
 
-def _is_v41_model_config(raw: dict) -> bool:
+def _is_v41_model_config(raw: dict[str, Any]) -> bool:
     return _V41_SHARED <= set(raw) <= _V41_KEYS
 
 
-def read_v41_model_config(raw: dict, *, section: str = "model_config") -> ModelConfig:
+def read_v41_model_config(raw: dict[str, Any], *, section: str = "model_config") -> ModelConfig:
     """Describe v4.1 weights as the v5 model they can initialize. ``section`` is the name
     the config has in error messages.
 
@@ -172,7 +173,7 @@ def read_v41_model_config(raw: dict, *, section: str = "model_config") -> ModelC
 
 
 def read_source_model_config(
-    raw: dict, *, section: str = "model_config"
+    raw: dict[str, Any], *, section: str = "model_config"
 ) -> tuple[ModelConfig, bool]:
     """Parse the model config of initialization weights; the flag tells v4.1 weights.
 
@@ -191,7 +192,7 @@ def read_source_model_config(
 @torch.no_grad()
 def initialize_control_token_rows(
     key: str, weight: torch.Tensor, existing: torch.Tensor, sources: list[list[int] | None]
-) -> dict:
+) -> dict[str, Any]:
     """Initialize the appended rows from existing vocabulary rows and record their origin."""
     copied_rows = existing.shape[0]
     if weight.shape[0] != copied_rows + len(sources):

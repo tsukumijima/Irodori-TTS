@@ -3,6 +3,7 @@ tokens, used for the transcript and for the voice and style captions."""
 
 import copy
 from collections.abc import Sequence
+from typing import cast
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -16,7 +17,9 @@ def register_special_tokens(tokenizer, tokens: Sequence[str], *, base_vocab_size
         return
     from tokenizers import AddedToken
 
-    if len(set(tokens)) != len(tokens) or any(not isinstance(t, str) or not t for t in tokens):
+    if len(set(tokens)) != len(tokens) or any(
+        not isinstance(t, str) or not t for t in cast(Sequence[object], tokens)
+    ):
         raise ValueError("Special tokens must be unique nonempty strings")
     if len(tokenizer) not in (base_vocab_size, base_vocab_size + len(tokens)):
         raise ValueError(
@@ -109,7 +112,7 @@ class PretrainedTextTokenizer:
 
     @property
     def vocab_size(self) -> int:
-        return int(len(self.tokenizer))
+        return len(self.tokenizer)
 
     @property
     def bos_token_id(self) -> int | None:

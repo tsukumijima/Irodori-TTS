@@ -8,6 +8,8 @@ in the batch; the model applies them (``Conditions.drop_rows``).
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from irodori_tts.config import TrainConfig
@@ -33,13 +35,13 @@ CONDITION_USAGE_KEYS = (
 
 
 def draw_condition_dropout(
-    batch: dict,
+    batch: dict[str, Any],
     device: torch.device | str,
     train_cfg: TrainConfig,
     *,
     include_duration: bool = False,
     drop_text_style: bool = True,
-) -> dict:
+) -> dict[str, Any]:
     """Move a collated batch to ``device`` and add its ``*_drop`` row masks.
 
     A row that has both a voice caption and a reference keeps exactly one of them as its
@@ -108,7 +110,7 @@ def draw_condition_dropout(
 
 
 def duration_condition_presence(
-    batch: dict, *, speaker_inversion: bool = False
+    batch: dict[str, Any], *, speaker_inversion: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Per row, whether the Duration-only forward sees a reference, a voice caption and a
     style caption: present in the batch and not dropped. With Speaker Inversion every row
@@ -126,7 +128,7 @@ def duration_condition_presence(
     return speaker, masks["voice"], masks["style"]
 
 
-def condition_usage_totals(batch: dict) -> torch.Tensor:
+def condition_usage_totals(batch: dict[str, Any]) -> torch.Tensor:
     """Row counts of one batch after :func:`draw_condition_dropout`, in the order of
     ``CONDITION_USAGE_KEYS``: captions missing from the data, captions dropped at random,
     voice/style combinations seen by the model, rows whose tags were removed, and the

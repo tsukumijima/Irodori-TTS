@@ -4,9 +4,11 @@ and pads a batch."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import random
+import typing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,7 @@ _MANIFEST_INDEX_CACHE_VERSION = 7
 _SCOPED_OPENING_TAGS = tuple(f"<{name}>" for name in SCOPED_ANNOTATION_TAGS)
 
 
-def _caption_candidates(values: list) -> list[str]:
+def _caption_candidates(values: list[Any]) -> list[str]:
     texts = (str(value).strip() for value in values if value is not None)
     return [text for text in texts if text]
 
@@ -58,8 +60,9 @@ def sample_window(length: int, cfg: SamplingConfig, rng=random) -> tuple[int, in
 def length_repeat_counts(num_frames: torch.Tensor, rules: list[list[int]]) -> torch.Tensor:
     """Reads per epoch for each clip: ``rules`` is [[frames, count], ...], and a clip
     longer than ``frames`` is read ``count`` times (the largest matching threshold wins)."""
-    parsed = []
-    for rule in rules:
+    parsed: list[tuple[int, int]] = []
+
+    for rule in typing.cast(list[object], rules):
         if not isinstance(rule, (list, tuple)) or len(rule) != 2:
             raise ValueError("length_repeat must be a list of [frames, count] pairs")
         frames, count = int(rule[0]), int(rule[1])
@@ -67,7 +70,7 @@ def length_repeat_counts(num_frames: torch.Tensor, rules: list[list[int]]) -> to
             raise ValueError("length_repeat needs frames >= 0 and count >= 1")
         parsed.append((frames, count))
     parsed.sort()
-    if any(a[0] == b[0] for a, b in zip(parsed, parsed[1:], strict=False)):
+    if any(a[0] == b[0] for a, b in itertools.pairwise(parsed)):
         raise ValueError("length_repeat thresholds must be distinct")
     repeats = torch.ones(num_frames.shape, dtype=torch.int64)
     for frames, count in parsed:
@@ -75,7 +78,7 @@ def length_repeat_counts(num_frames: torch.Tensor, rules: list[list[int]]) -> to
     return repeats
 
 
-class LatentTextDataset(Dataset):
+class LatentTextDataset(Dataset[dict[str, Any]]):
     """
     Manifest format (JSONL), one clip per line:
       {"text": "...", "latent_path": "path/to/latent.pt", "num_frames": 123,
@@ -333,7 +336,7 @@ class LatentTextDataset(Dataset):
     def __getitem__(self, index: int) -> dict[str, Any]:
         state = random.getstate()
         replica = 0
-        if self.read_sample is not None:
+        if self.read_sample is not None and self.read_replica is not None:
             replica = int(self.read_replica[index])
             index = int(self.read_sample[index])
         seed = f"{self.base_seed}:{self.epoch}:{self._sample_index(index)}"

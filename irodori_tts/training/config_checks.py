@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -128,8 +129,8 @@ def resolve_mode_settings(run: RunConfig) -> RunConfig:
 def validate_meanflow_resume_objective(
     train_cfg: TrainConfig,
     *,
-    resume_train_cfg: dict,
-    resume_model_cfg: dict,
+    resume_train_cfg: dict[str, Any],
+    resume_model_cfg: dict[str, Any],
 ) -> None:
     """Prevent a MeanFlow checkpoint and Muon state resuming onto a new target."""
     if str(resume_train_cfg.get("train_mode", "")).strip().lower() != "meanflow_distill":
@@ -397,6 +398,9 @@ def _check_lora(run: RunConfig) -> None:
 def _check_resume(run: RunConfig) -> None:
     train_cfg = run.train_cfg
     resume = run.resume
+
+    if resume is None:
+        raise ValueError("_check_resume() requires a resume checkpoint.")
     check_model_config_compatibility(
         resume.path, read_v5_model_config(resume.model_config), run.model_cfg
     )

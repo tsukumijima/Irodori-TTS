@@ -4,6 +4,7 @@ source, a word-level tokenizer and checkpoints written the way training writes t
 import functools
 import json
 import tempfile
+from typing import Any, cast
 
 import torch
 from safetensors.torch import save_file
@@ -25,6 +26,7 @@ from irodori_tts.checkpoint import (
     read_v5_model_config,
 )
 from irodori_tts.config import ModelConfig, TrainConfig
+from irodori_tts.duration_predictor import DurationPredictor
 from irodori_tts.duration_units import bracket_token_codes
 from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.training.checkpoints import save_checkpoint
@@ -454,3 +456,51 @@ def v41_target(config):
         pretrained_backbone_config=tiny_backbone_config(config.text_vocab_size).to_dict(),
         load_pretrained_backbone_weights=False,
     )
+
+
+def input_embedding_weight(text_backbone) -> torch.Tensor:
+    """
+    事前学習済みテキストバックボーンの入力埋め込み行列を返す。
+
+    Args:
+        text_backbone: `pretrained_text_backbone` または `pretrained_caption_backbone`
+
+    Returns:
+        torch.Tensor: 入力埋め込みの重み (vocab, hidden)
+    """
+
+    weight = text_backbone.backbone.get_input_embeddings().weight
+    assert isinstance(weight, torch.Tensor)
+    return weight
+
+
+def initialization_audit(model: torch.nn.Module) -> dict[str, Any]:
+    """
+    初期化処理がモデルへ残した記録 (コピー・新規作成・破棄した重み) を返す。
+
+    Args:
+        model (torch.nn.Module): 初期化済みのモデル
+
+    Returns:
+        dict[str, Any]: `initialization_audit` の内容
+    """
+
+    audit = model.__dict__["initialization_audit"]
+    assert isinstance(audit, dict)
+    return cast(dict[str, Any], audit)
+
+
+def v5_duration_predictor(model: torch.nn.Module) -> DurationPredictor:
+    """
+    v5 のモデルの Duration Predictor を返す。
+
+    Args:
+        model (torch.nn.Module): Duration Predictor を持つ v5 のモデル
+
+    Returns:
+        DurationPredictor: モデルの Duration Predictor
+    """
+
+    predictor = model.duration_predictor
+    assert isinstance(predictor, DurationPredictor)
+    return predictor

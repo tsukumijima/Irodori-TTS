@@ -16,11 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
-from typing import Any
+from typing import Any, TextIO
 
 import torch
 import torch.multiprocessing as mp
-from datasets import Audio, load_dataset
+from datasets import Audio, Dataset, IterableDataset, load_dataset
 from tqdm import tqdm
 
 from irodori_tts.codec import DACVAECodec
@@ -282,8 +282,8 @@ def _prepare_example(
 def _start_prefetch(
     iterator: Iterable[_PreparedItem | tuple[int, dict[str, Any]]],
     args: argparse.Namespace,
-) -> tuple[Queue, Event, Thread]:
-    queue: Queue = Queue(maxsize=max(1, args.prefetch))
+) -> tuple[Queue[_PreparedItem | object], Event, Thread]:
+    queue: Queue[_PreparedItem | object] = Queue(maxsize=max(1, args.prefetch))
     stop_event = Event()
     worker_count = max(1, int(getattr(args, "prefetch_workers", 1)))
     if worker_count == 1:
@@ -314,7 +314,9 @@ def _start_prefetch(
         thread.start()
         return queue, stop_event, thread
 
-    raw_queue: Queue = Queue(maxsize=max(1, args.prefetch * worker_count))
+    raw_queue: Queue[tuple[int, dict[str, Any]] | object] = Queue(
+        maxsize=max(1, args.prefetch * worker_count)
+    )
 
     def _reader() -> None:
         try:
@@ -373,13 +375,16 @@ def _count_rank_items_contiguous(start: int, end: int, rank: int, world_size: in
     if end <= start:
         return 0
     total = end - start
-    per_rank = int(math.ceil(total / world_size))
+    per_rank = math.ceil(total / world_size)
     shard_start = start + (rank * per_rank)
     shard_end = min(end, shard_start + per_rank)
     return max(0, shard_end - shard_start)
 
 
-def _is_map_style_dataset(dataset, args: argparse.Namespace) -> bool:
+def _is_map_style_dataset(
+    dataset: Dataset | IterableDataset,
+    args: argparse.Namespace,
+) -> bool:
     return not args.streaming and hasattr(dataset, "__len__") and hasattr(dataset, "__getitem__")
 
 
@@ -391,7 +396,7 @@ def _resolve_shard_strategy(args: argparse.Namespace, *, is_map_style: bool) -> 
 
 
 def _iter_rank_examples(
-    dataset,
+    dataset: Dataset | IterableDataset,
     *,
     args: argparse.Namespace,
     rank: int,
@@ -423,7 +428,7 @@ def _iter_rank_examples(
 
         if shard_strategy == "contiguous":
             total = ds_len - start
-            per_rank = int(math.ceil(total / world_size))
+            per_rank = math.ceil(total / world_size)
             shard_start = start + (rank * per_rank)
             shard_end = min(ds_len, shard_start + per_rank)
             return _iter_map(range(shard_start, shard_end))
@@ -644,7 +649,7 @@ def _run_worker(
         else:
             print(message)
 
-    def _handle_item(item: _PreparedItem, *, stop_requested: bool, out_f) -> None:
+    def _handle_item(item: _PreparedItem, *, stop_requested: bool, out_f: TextIO) -> None:
         nonlocal seen, written
         seen += 1
         if show_progress:

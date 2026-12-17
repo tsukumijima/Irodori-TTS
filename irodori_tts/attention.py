@@ -95,6 +95,8 @@ def fa3_usable(device: torch.device, dtype: torch.dtype) -> bool:
 
 
 def _fa3(q, k, v, cu_q, cu_k, max_q, max_k, *, seqused_q=None, seqused_k=None):
+    if _fa3_varlen_func is None:
+        raise RuntimeError("FlashAttention-3 is not available.")
     out = _fa3_varlen_func(
         q,
         k,

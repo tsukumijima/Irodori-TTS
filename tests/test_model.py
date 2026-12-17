@@ -125,9 +125,11 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(int(target_start[1]), 2999)
         self.assertTrue(torch.isfinite(state).all())
         state[:, :, 0].sum().backward()
-        self.assertGreater(float(raw.grad[0, -1].abs().sum()), 0)
-        self.assertGreater(float(raw.grad[1, 2998].abs().sum()), 0)
-        self.assertEqual(int(torch.count_nonzero(raw.grad[~mask])), 0)
+        gradient = raw.grad
+        assert gradient is not None
+        self.assertGreater(float(gradient[0, -1].abs().sum()), 0)
+        self.assertGreater(float(gradient[1, 2998].abs().sum()), 0)
+        self.assertEqual(int(torch.count_nonzero(gradient[~mask])), 0)
         self.assertTrue(
             all(
                 p.grad is not None and torch.isfinite(p.grad).all()

@@ -37,6 +37,7 @@ from tests.support import (
     tiny_config,
     tiny_model,
     tiny_t5gemma2_model,
+    v5_duration_predictor,
 )
 
 
@@ -259,7 +260,7 @@ class LoraPresetTests(unittest.TestCase):
             ["duration_predictor"],
         )
         self.assertIsNone(resolve_lora_modules_to_save("auto", use_duration_predictor=False))
-        predictor = tiny_model(use_duration_predictor=True).duration_predictor
+        predictor = v5_duration_predictor(tiny_model(use_duration_predictor=True))
         predictor_parameters = {name for name, _ in predictor.named_parameters()}
         for preset in LORA_TARGET_PRESETS:
             with self.subTest(preset=preset):
@@ -349,8 +350,9 @@ class LoraTrainableParameterTests(unittest.TestCase):
     def test_attention_presets_adapt_the_history_encoder(self):
         for preset in ("all_attn", "all_attn_mlp", "all_linear"):
             model = TextToLatentRFDiT(tiny_config())
-            wrapped = apply_lora(model, TrainConfig(lora_enabled=True, lora_target_modules=preset))
-            prefix = wrapped.prefix_encoder.blocks[0]
+            # PEFT は LoRA の層をモデルへ直接差し込むため、元のモデルから層を参照する
+            apply_lora(model, TrainConfig(lora_enabled=True, lora_target_modules=preset))
+            prefix = model.prefix_encoder.blocks[0]
             for name in ("wq", "wk", "wv", "wo", "gate"):
                 with self.subTest(preset=preset, projection=name):
                     self.assertTrue(
@@ -364,9 +366,9 @@ class LoraInferenceTests(unittest.TestCase):
     def test_load_adapter_on_int8_weight_only_base(self):
         # Dynamic inference never merges the adapter into the packed weight.
         adapter = apply_preset(tiny_model(), ["blocks.0.attention.wq"], None)
-        layer = adapter.blocks[0].attention.wq
-        layer.lora_A["default"].weight.fill_(0.1)
-        layer.lora_B["default"].weight.fill_(0.1)
+        projection = adapter.get_submodule("base_model.model.blocks.0.attention.wq")
+        for name in ("lora_A.default.weight", "lora_B.default.weight"):
+            projection.get_parameter(name).fill_(0.1)
         model = tiny_model().eval().bfloat16()
         quantize_model(model)
         x = torch.ones(1, 2, model.cfg.model_dim, dtype=torch.bfloat16)
@@ -374,9 +376,10 @@ class LoraInferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path:
             adapter.save_pretrained(path)
             loaded = load_lora_adapter(model, path, is_trainable=False, torch_device="cpu")
-        self.assertFalse(torch.equal(loaded.blocks[0].attention.wq(x), base))
+        projection = model.blocks[0].attention.wq
+        self.assertFalse(torch.equal(projection(x), base))
         with loaded.disable_adapter():
-            torch.testing.assert_close(loaded.blocks[0].attention.wq(x), base)
+            torch.testing.assert_close(projection(x), base)
 
 
 class LoraMergeTests(unittest.TestCase):
@@ -490,7 +493,9 @@ class LoraMergeTests(unittest.TestCase):
             ):
                 start("rf.pt", modules_to_save=modules_to_save, use_duration_predictor=True)
         # What the merge accepts, and full training from either base, is not affected.
-        self.assertEqual(start("rf.pt").path, self.root / "rf.pt")
+        base = start("rf.pt")
+        assert base is not None
+        self.assertEqual(base.path, self.root / "rf.pt")
         start("rf.pt", modules_to_save=None)
         start("rf.pt", use_duration_predictor=True)
         start(
@@ -522,14 +527,18 @@ class LoraMergeTests(unittest.TestCase):
             file: hashlib.sha256(file.read_bytes()).hexdigest() for file in files if file.is_file()
         }
 
-    def check_merge_of_exported_base(self, dtype_of, *, adapter_adds_predictor, **lora_settings):
+    def check_merge_of_exported_base(self, dtype, *, adapter_adds_predictor, **lora_settings):
         """The merge is base + (lora_alpha / lora_r) * B @ A in FP32, stored in the dtypes of
-        the base; ``dtype_of`` gives the floating dtype of each base tensor."""
-        if isinstance(dtype_of, torch.dtype):
-            single_dtype = dtype_of
+        the base; ``dtype`` is the floating dtype of every base tensor, or a function that
+        gives it for each."""
+        if isinstance(dtype, torch.dtype):
+            single_dtype = dtype
 
             def dtype_of(key):
                 return single_dtype
+
+        else:
+            dtype_of = dtype
 
         base_model = tiny_model(use_duration_predictor=not adapter_adds_predictor)
         with torch.no_grad():
@@ -544,7 +553,7 @@ class LoraMergeTests(unittest.TestCase):
         saved = save_adapter(
             self.root / "adapter", model, self.root / "base.safetensors", **settings
         )
-        scale = settings["lora_alpha"] / settings["lora_r"]
+        scale = float(settings["lora_alpha"]) / float(settings["lora_r"])
         # The wrapped model: adapter weights, and the base weights with the biases that
         # lora_bias trained.
         trained = {

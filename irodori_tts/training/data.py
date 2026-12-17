@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -176,7 +177,7 @@ class LengthGroupedSampler(Sampler[int]):
         return iter(local_indices)
 
 
-def move_batch_to_device(batch: dict, device: torch.device) -> dict:
+def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
     """A copy of the batch with its tensors on ``device``."""
     return {
         key: value.to(device, non_blocking=True) if isinstance(value, torch.Tensor) else value
@@ -184,7 +185,7 @@ def move_batch_to_device(batch: dict, device: torch.device) -> dict:
     }
 
 
-def _record_batch_stream(batch: dict, stream: torch.cuda.Stream) -> None:
+def _record_batch_stream(batch: dict[str, Any], stream: torch.cuda.Stream) -> None:
     for value in batch.values():
         if isinstance(value, torch.Tensor):
             value.record_stream(stream)
@@ -233,7 +234,7 @@ def collect_dataloader_state(
     distributed: bool,
     rank: int,
     world_size: int,
-) -> dict:
+) -> dict[str, Any]:
     """The loader position of every rank, for a checkpoint. With DDP this is a collective
     call: every rank must make it."""
     local_state = loader.state_dict()
@@ -244,7 +245,7 @@ def collect_dataloader_state(
             "rank_states": [local_state],
         }
 
-    rank_states: list[dict | None] = [None for _ in range(world_size)]
+    rank_states: list[dict[str, Any] | None] = [None for _ in range(world_size)]
     dist.all_gather_object(rank_states, local_state)
     return {
         "version": 1,
@@ -255,12 +256,12 @@ def collect_dataloader_state(
 
 
 def select_dataloader_state_for_rank(
-    payload: dict,
+    payload: dict[str, Any],
     *,
     distributed: bool,
     rank: int,
     world_size: int,
-) -> dict | None:
+) -> dict[str, Any] | None:
     """This rank's loader position from a checkpoint payload, or None if it has none. The
     number of ranks must be the one the checkpoint was saved with."""
     state = payload.get(DATALOADER_STATE_KEY)
@@ -306,7 +307,7 @@ class TrainingData:
     train_sampler: LengthGroupedSampler | StatefulDistributedSampler | None
     loader: StatefulDataLoader
     # None: no validation split.
-    valid_loader: TorchDataLoader | None
+    valid_loader: TorchDataLoader[dict[str, Any]] | None
 
 
 def _reference_frame_range(
@@ -316,10 +317,10 @@ def _reference_frame_range(
     ``(None, None)`` when ``ref_max_seconds`` turns the concatenation off."""
     if train_cfg.ref_max_seconds <= 0.0:
         return None, None
-    ref_min_frames = max(1, int(round(float(train_cfg.ref_min_seconds) * FRAMES_PER_SECOND)))
+    ref_min_frames = max(1, round(float(train_cfg.ref_min_seconds) * FRAMES_PER_SECOND))
     ref_max_frames = max(
         ref_min_frames,
-        int(round(float(train_cfg.ref_max_seconds) * FRAMES_PER_SECOND)),
+        round(float(train_cfg.ref_max_seconds) * FRAMES_PER_SECOND),
     )
     if is_main_process:
         print(

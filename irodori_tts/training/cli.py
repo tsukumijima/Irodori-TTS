@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -361,12 +362,12 @@ class ResumeCheckpoint:
     path: Path
     # Everything the checkpoint holds: weights, optimizer and scheduler state, step,
     # loader position.
-    payload: dict
-    model_config: dict
-    train_config: dict
+    payload: dict[str, Any]
+    model_config: dict[str, Any]
+    train_config: dict[str, Any]
     # Base checkpoint of a LoRA run (``{"mode": "checkpoint", "checkpoint_path": ...}``).
-    base_init: dict | None
-    text_encoder_config: dict | None
+    base_init: dict[str, Any] | None
+    text_encoder_config: dict[str, Any] | None
 
 
 @dataclass(frozen=True)
@@ -465,9 +466,9 @@ def load_run_config(args: argparse.Namespace, *, is_main_process: bool) -> RunCo
 def _restore_resume_lora_config(
     train_cfg: TrainConfig,
     *,
-    resume_train_cfg: dict,
+    resume_train_cfg: dict[str, Any],
     args: argparse.Namespace,
-    exp_cfg: dict,
+    exp_cfg: dict[str, Any],
 ) -> TrainConfig:
     train_overrides = exp_cfg.get("train", {})
     if not isinstance(train_overrides, dict):

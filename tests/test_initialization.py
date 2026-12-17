@@ -24,6 +24,8 @@ from irodori_tts.training.checkpoint_init import (
 from tests.support import (
     TINY_SPECIAL_TOKENS,
     batch,
+    initialization_audit,
+    input_embedding_weight,
     make_nonzero,
     roundtrip_checkpoint,
     save_tiny_backbone,
@@ -288,7 +290,7 @@ class InitializationTests(unittest.TestCase):
         migrated = migrate(tiny_config(use_duration_predictor=True, duration_hidden_dim=32))
         torch.testing.assert_close(migrated.out_proj.weight, state["out_proj.weight"])
         self.assertEqual(
-            set(migrated.initialization_audit["discarded"]),
+            set(initialization_audit(migrated)["discarded"]),
             {key for key in state if key.startswith("duration_predictor.")},
         )
         for field, value in (("prefix_layers", 2), ("prefix_heads", 4), ("prefix_patch_size", 2)):
@@ -334,7 +336,7 @@ class ControlTokenInitializationTests(unittest.TestCase):
             )
             new = TextToLatentRFDiT(cfg)
             hub_embedding = AutoModel.from_pretrained(root).get_input_embeddings().weight
-            new_embedding = new.pretrained_text_backbone.backbone.get_input_embeddings().weight
+            new_embedding = input_embedding_weight(new.pretrained_text_backbone)
             torch.testing.assert_close(new_embedding[:4], hub_embedding, rtol=0, atol=0)
             torch.testing.assert_close(
                 new_embedding[4:], hub_embedding.mean(0).expand(14, -1), atol=1e-5, rtol=0
@@ -356,7 +358,7 @@ class ControlTokenInitializationTests(unittest.TestCase):
                 allow_new_tokens=True,
                 preloaded_checkpoint=LoadedCheckpoint(old_state, old_config, None, None),
             )
-            embedding = new.pretrained_text_backbone.backbone.get_input_embeddings().weight
+            embedding = input_embedding_weight(new.pretrained_text_backbone)
             self.assertEqual(embedding.shape, (18, hub_embedding.shape[1]))
             torch.testing.assert_close(
                 embedding[:4],
@@ -369,7 +371,9 @@ class ControlTokenInitializationTests(unittest.TestCase):
             torch.testing.assert_close(
                 embedding[4:], old_rows.mean(dim=0).expand(14, -1), rtol=0, atol=1e-7
             )
-            self.assertEqual(new.initialization_audit["expanded"][0]["new_row_init"], ["mean"] * 14)
+            self.assertEqual(
+                initialization_audit(new)["expanded"][0]["new_row_init"], ["mean"] * 14
+            )
             # Chosen vocabulary rows: one token copies its row, several are averaged,
             # and tokens without an entry keep the mean of all rows.
             tokenizer = PretrainedTextTokenizer.from_pretrained(
@@ -381,14 +385,10 @@ class ControlTokenInitializationTests(unittest.TestCase):
                 tokenizer,
                 4,
             )
+            assert sources is not None
             self.assertEqual(sources[:3], [[2], [2, 3], None])
             fresh = TextToLatentRFDiT(cfg)
-            hf_rows = (
-                fresh.pretrained_text_backbone.backbone.get_input_embeddings()
-                .weight[:4]
-                .detach()
-                .clone()
-            )
+            hf_rows = input_embedding_weight(fresh.pretrained_text_backbone)[:4].detach().clone()
             apply_base_initialization(
                 fresh,
                 model_cfg=cfg,
@@ -406,8 +406,8 @@ class ControlTokenInitializationTests(unittest.TestCase):
             )
             for key in fresh.condition_token_embedding_keys():
                 torch.testing.assert_close(fresh.state_dict()[key], expected, rtol=0, atol=0)
-            self.assertEqual(len(fresh.initialization_audit["expanded"]), 2)
-            for entry in fresh.initialization_audit["expanded"]:
+            self.assertEqual(len(initialization_audit(fresh)["expanded"]), 2)
+            for entry in initialization_audit(fresh)["expanded"]:
                 self.assertEqual(entry["new_row_init"], [[2], [2, 3]] + ["mean"] * 12)
             chosen = TextToLatentRFDiT(cfg)
             audit = initialize(
@@ -416,7 +416,7 @@ class ControlTokenInitializationTests(unittest.TestCase):
                 new_row_sources=sources,
             )
             for backbone in (chosen.pretrained_text_backbone, chosen.pretrained_caption_backbone):
-                rows = backbone.backbone.get_input_embeddings().weight
+                rows = input_embedding_weight(backbone)
                 torch.testing.assert_close(rows[4], old_rows[2], rtol=0, atol=0)
                 torch.testing.assert_close(rows[5], old_rows[2:4].mean(0), rtol=0, atol=1e-7)
                 torch.testing.assert_close(rows[6], old_rows.mean(0), rtol=0, atol=1e-7)
@@ -432,20 +432,22 @@ class ControlTokenInitializationTests(unittest.TestCase):
                         mapping, cfg.text_special_tokens_resolved, tokenizer, 4
                     )
             torch.testing.assert_close(
-                new.pretrained_caption_backbone.backbone.get_input_embeddings().weight[:4],
+                input_embedding_weight(new.pretrained_caption_backbone)[:4],
                 embedding[:4],
                 rtol=0,
                 atol=0,
             )
-            self.assertEqual(len(new.initialization_audit["expanded"]), 2)
+            self.assertEqual(len(initialization_audit(new)["expanded"]), 2)
             self.assertEqual(new.pretrained_text_backbone.config_dict["vocab_size"], 18)
             b = batch()
             for name in ("text", "voice", "style"):
                 b[name + "_ids"] = torch.tensor([[12, 2, 13], [12, 3, 13]])
                 b[name + "_mask"] = torch.ones(2, 3, dtype=torch.bool)
             new.encode_conditions(b).text[..., 0].sum().backward()
-            self.assertGreater(embedding.grad[12].abs().sum().item(), 0)
-            self.assertFalse(torch.equal(embedding.grad[12], embedding.grad[13]))
+            gradient = embedding.grad
+            assert gradient is not None
+            self.assertGreater(gradient[12].abs().sum().item(), 0)
+            self.assertFalse(torch.equal(gradient[12], gradient[13]))
             with self.assertRaisesRegex(ValueError, "text_special_tokens"):
                 check_model_config_compatibility(
                     root / "old.pt", read_source_model_config(old_config)[0], cfg
