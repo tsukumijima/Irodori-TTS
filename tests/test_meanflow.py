@@ -421,7 +421,9 @@ class MeanFlowTeacherCheckpointTests(unittest.TestCase):
         # A resumed distillation reloads its teacher as a v5 model.
         with self.assertRaisesRegex(ValueError, "needs a v5 teacher checkpoint"):
             start("v41.safetensors")
-        self.assertEqual(start("rf.pt").path, self.root / "rf.pt")
+        base = start("rf.pt")
+        assert base is not None
+        self.assertEqual(base.path, self.root / "rf.pt")
 
 
 class MeanFlowVoiceCaptionTests(unittest.TestCase):

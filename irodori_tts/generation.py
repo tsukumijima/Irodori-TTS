@@ -71,6 +71,8 @@ def generate_latents(
     in the batch remove a condition from their rows (``Conditions.drop_rows``); a row
     whose text is dropped gets no tag branch.
 
+    A v4.1 model generates without preceding audio: its rows must not carry any.
+
     Returns latents (B, max(total_frames), latent_dim), zero beyond each row's length.
     """
     bsz = batch["text_ids"].shape[0]
@@ -109,20 +111,28 @@ def generate_latents(
             text[tag_rows], text_mask[tag_rows] = state, mask
             untagged = (text, text_mask)
 
-        histories = _crop_histories(
-            batch, lengths, max_prefix_frames=max_prefix_frames, max_clip_frames=max_clip_frames
-        )
-        history, history_mask = pad_latents(histories)
-        prefix, prefix_mask, prefix_positions, target_start = model.encode_prefix(
-            history.to(device), history_mask.to(device)
-        )
-        conditions = replace(
-            conditions,
-            prefix=prefix,
-            prefix_mask=prefix_mask,
-            prefix_positions=prefix_positions,
-            target_start=target_start,
-        )
+        if model.is_v4:
+            # v4 has no prefix encoder and always starts at frame zero.
+            if bool(batch["prefix_mask"].any()):
+                raise ValueError("v4.1 models do not support preceding audio (continuation).")
+        else:
+            histories = _crop_histories(
+                batch,
+                lengths,
+                max_prefix_frames=max_prefix_frames,
+                max_clip_frames=max_clip_frames,
+            )
+            history, history_mask = pad_latents(histories)
+            prefix, prefix_mask, prefix_positions, target_start = model.encode_prefix(
+                history.to(device), history_mask.to(device)
+            )
+            conditions = replace(
+                conditions,
+                prefix=prefix,
+                prefix_mask=prefix_mask,
+                prefix_positions=prefix_positions,
+                target_start=target_start,
+            )
 
         width = max(lengths)
         latent_mask = (

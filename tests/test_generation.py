@@ -7,18 +7,52 @@ from unittest.mock import patch
 import torch
 
 from irodori_tts import generation
+from irodori_tts.conditions import Conditions
 from irodori_tts.config import TrainConfig
 from irodori_tts.generation import generate_latents
 from irodori_tts.guidance import DEFAULT_TAG_SCALE, CfgGuidance
 from irodori_tts.model import TextToLatentRFDiT
-from irodori_tts.rf import sample_euler_rf_cfg
-from tests.support import batch, make_nonzero, tiny_config
+from irodori_tts.rf import (
+    combine_guided_velocity,
+    compute_tag_coefficients,
+    compute_time_schedule,
+    drop_speaker_condition,
+    resolve_active_guidance_per_step,
+    resolve_guidance_scales,
+    sample_euler_rf_cfg,
+)
+from tests.support import batch, make_nonzero, tiny_config, tiny_model
 
 
 class GuidanceTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
         torch.manual_seed(17)
+
+    @torch.inference_mode()
+    def test_v5_guidance_reproduces_upstream_sampling(self):
+        # CPU output of aeff593 for a seeded tiny model, without continuation.
+        model = tiny_model().eval()
+        make_nonzero(model)
+        inputs = {key: value[1:] for key, value in batch().items()}
+        generated = sample_euler_rf_cfg(
+            model,
+            model.encode_conditions(inputs),
+            torch.ones(1, 4, dtype=torch.bool),
+            initial_noise=torch.linspace(-1, 1, 16).reshape(1, 4, 4),
+            num_steps=4,
+            t_schedule_mode="sway",
+            guidance=CfgGuidance(scale_text=2, scale_speaker=4, scale_voice=3, scale_style=2),
+        )
+        expected = torch.tensor(
+            [
+                [-0.43457890, -0.80512714, -0.69916499, -1.06063795],
+                [-0.07451907, -0.37628311, -0.10105278, -0.73472929],
+                [0.02962069, 0.01563750, 0.45505092, -0.32215479],
+                [0.18922392, 0.57427800, 0.90226102, 0.42113209],
+            ]
+        )
+        torch.testing.assert_close(generated[0], expected, rtol=1e-5, atol=1e-5)
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None, "requires CUDA")
     @torch.inference_mode()
@@ -396,6 +430,130 @@ class GuidanceTests(unittest.TestCase):
                     self.assertEqual(unconditional_prefix.any(1).tolist(), [True, False])
 
 
+class SamplerBuildingBlockTests(unittest.TestCase):
+    """The public pieces of the RF sampler, which other inference pipelines reuse."""
+
+    def setUp(self):
+        torch.set_num_threads(2)
+        torch.manual_seed(17)
+
+    def test_time_schedule_modes(self):
+        linear = compute_time_schedule(4, "linear", -1.0, torch.device("cpu"))
+        torch.testing.assert_close(linear, torch.linspace(1.0, 0.0, 5) * 0.999)
+        sway = compute_time_schedule(4, " Sway ", -1.0, torch.device("cpu"))
+        torch.testing.assert_close(sway[[0, -1]], torch.tensor([0.999, 0.0]))
+        self.assertTrue(bool(torch.all(sway[:-1] > sway[1:])))
+        # A negative coefficient takes smaller steps near the noise end.
+        steps = sway[:-1] - sway[1:]
+        self.assertLess(float(steps[0]), float(steps[-1]))
+        for mode, coeff in (("cosine", -1.0), ("sway", float("nan"))):
+            with self.subTest(mode=mode, coeff=coeff), self.assertRaises(ValueError):
+                compute_time_schedule(4, mode, coeff, torch.device("cpu"))
+
+    def test_tag_coefficient_is_the_tag_scale_minus_the_text_scale_per_interval(self):
+        guidance = CfgGuidance(scale_tag=5.0, min_t=0.5, min_t_tag=0.7)
+        self.assertEqual(compute_tag_coefficients(guidance, 3.0, [0.9, 0.6, 0.3]), [2.0, -3.0, 0.0])
+        # Without text guidance only the tag interval is left.
+        self.assertEqual(compute_tag_coefficients(guidance, 0.0, [0.9, 0.6]), [5.0, 0.0])
+
+    @torch.inference_mode()
+    def test_speaker_drop_masks_the_preceding_audio_of_rows_with_a_speaker_only(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        b = batch()
+        b["prefix_mask"][1, :4] = True
+        b["ref_mask"][0] = False
+        cond = model.encode_conditions(b)
+        prefix_before = cond.prefix_mask.clone()
+        dropped = drop_speaker_condition(cond)
+        self.assertFalse(bool(dropped.speaker_mask.any()))
+        self.assertTrue(torch.equal(dropped.prefix_mask[0], prefix_before[0]))
+        self.assertFalse(bool(dropped.prefix_mask[1].any()))
+        # The conditioned branch is left as it was.
+        self.assertTrue(torch.equal(cond.prefix_mask, prefix_before))
+        self.assertTrue(bool(cond.speaker_mask[1].any()))
+
+    @torch.inference_mode()
+    def test_guided_conditions_need_a_positive_scale_and_a_present_condition(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        b = batch()
+        b["style_mask"].zero_()
+        cond = model.encode_conditions(b)
+        scales = resolve_guidance_scales(
+            CfgGuidance(scale_text=2.0, scale_speaker=0.0, scale_voice=1.5, scale_style=4.0), cond
+        )
+        self.assertEqual(scales, {"text": 2.0, "voice": 1.5})
+        with self.assertRaisesRegex(ValueError, "cfg_min_t_voice must be finite"):
+            resolve_guidance_scales(CfgGuidance(min_t_voice=float("inf")), cond)
+
+    def test_active_conditions_follow_their_intervals_and_the_tag_coefficient(self):
+        guidance = CfgGuidance(min_t=0.5, min_t_voice=0.7)
+        scales = {"text": 3.0, "speaker": 5.0, "voice": 3.0, "tag": 5.0}
+        active = resolve_active_guidance_per_step(
+            guidance, scales, [2.0, -3.0, 0.0], [0.9, 0.6, 0.3]
+        )
+        self.assertEqual(
+            active, [("text", "speaker", "voice", "tag"), ("text", "speaker", "tag"), ()]
+        )
+
+    def test_guided_velocity_combines_blocks_of_rows(self):
+        conditioned, text_drop, tag_drop = torch.randn(3, 2, 5, 4)
+        combined = combine_guided_velocity(
+            torch.cat((conditioned, text_drop, tag_drop)), ("text", "tag"), {"text": 3.0}, -1.5
+        )
+        expected = conditioned + 3.0 * (conditioned - text_drop) - 1.5 * (conditioned - tag_drop)
+        torch.testing.assert_close(combined, expected)
+        self.assertTrue(torch.equal(combine_guided_velocity(conditioned, (), {}, 0.0), conditioned))
+        with self.assertRaisesRegex(ValueError, "blocks of equal size"):
+            combine_guided_velocity(torch.randn(5, 3, 4), ("text",), {"text": 1.0}, 0.0)
+
+    @torch.inference_mode()
+    def test_building_blocks_reproduce_the_sampler(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        make_nonzero(model)
+        b = batch()
+        b["ref_mask"][0] = False
+        cond = model.encode_conditions(b)
+        guidance = CfgGuidance(
+            scale_text=2.0, scale_speaker=3.0, scale_voice=1.5, scale_style=0.0, min_t_voice=0.5
+        )
+        noise = torch.randn(2, 5, 4)
+        mask = torch.ones(2, 5, dtype=torch.bool)
+        actual = sample_euler_rf_cfg(
+            model,
+            cond,
+            mask,
+            guidance=guidance,
+            initial_noise=noise,
+            num_steps=2,
+            use_context_kv_cache=False,
+        )
+
+        schedule = compute_time_schedule(2, "linear", -1.0, torch.device("cpu"))
+        times = schedule[:-1].tolist()
+        scales = resolve_guidance_scales(guidance, cond)
+        coefficients = compute_tag_coefficients(guidance, scales.get("text", 0.0), times)
+        active = resolve_active_guidance_per_step(guidance, scales, coefficients, times)
+        # The second step (t < 0.5) is outside every interval and runs unguided.
+        self.assertEqual(active, [("text", "speaker", "voice"), ()])
+        dropped = {
+            "text": cond.drop("text"),
+            "speaker": drop_speaker_condition(cond),
+            "voice": cond.drop("voice"),
+        }
+        x = noise
+        for i, names in enumerate(active):
+            rows = 1 + len(names)
+            velocities = model.velocity(
+                x.repeat(rows, 1, 1),
+                torch.full((2 * rows,), float(schedule[i])),
+                Conditions.cat([cond] + [dropped[name] for name in names]),
+                mask.repeat(rows, 1),
+            )
+            velocity = combine_guided_velocity(velocities, names, scales, coefficients[i])
+            x = x + velocity * (schedule[i + 1] - schedule[i])
+        torch.testing.assert_close(actual, x)
+
+
 class GenerationTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
@@ -601,3 +759,26 @@ class GenerationTests(unittest.TestCase):
             speaker_uncond_mode=" NOISE ",
         )
         self.assertTrue(torch.isfinite(upper_case).all())
+
+    def test_non_finite_cfg_scales_are_rejected(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        make_nonzero(model)
+        b = batch()
+        with self.assertRaisesRegex(ValueError, "cfg_scale_tag"):
+            generate_latents(
+                model,
+                b,
+                16,
+                max_prefix_frames=7,
+                num_steps=2,
+                guidance=CfgGuidance(scale_tag=float("inf")),
+            )
+        with self.assertRaisesRegex(ValueError, "cfg_scale_text"):
+            generate_latents(
+                model,
+                b,
+                16,
+                max_prefix_frames=7,
+                num_steps=2,
+                guidance=CfgGuidance(scale_text=float("nan")),
+            )

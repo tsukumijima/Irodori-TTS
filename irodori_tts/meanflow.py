@@ -161,6 +161,9 @@ def _guided_velocity(
     ``branch_batch_size`` tasks per forward, each packed down to its active rows."""
     chunk_size = z.shape[0]
     base_index = torch.arange(chunk_size, device=z.device)
+    # When fused, the first group also evaluates the conditioned velocity.
+    v_base: torch.Tensor | None = None
+    guided: torch.Tensor | None = None
     if not fuse_base_branch or not tasks:
         v_base = evaluate(branches.conditions, z, tau, latent_mask, branches.base_kv)
         guided = v_base.clone()
@@ -172,7 +175,12 @@ def _guided_velocity(
         name, group_index, _ = task_group[0]
         single = len(task_group) == 1
         reuse_chunk = single and not include_base and group_sizes[0] == chunk_size
-        if single and name == "tag" and group_sizes[0] == branches.plain.text.shape[0]:
+        if (
+            single
+            and name == "tag"
+            and branches.plain is not None
+            and group_sizes[0] == branches.plain.text.shape[0]
+        ):
             # The tag rows are appended to the pool in sample order.
             group_conditions, group_kv = branches.plain, branches.tag_kv
             if include_base:
@@ -200,6 +208,8 @@ def _guided_velocity(
         if include_base:
             v_base, dropped_velocity = dropped_velocity.split([chunk_size, sum(group_sizes)])
             guided = v_base.clone()
+        if v_base is None or guided is None:
+            raise RuntimeError("The conditioned velocity of the rollout step was not evaluated.")
         for task, velocity in zip(
             task_group,
             dropped_velocity.split(group_sizes, dim=0),
@@ -210,6 +220,8 @@ def _guided_velocity(
                 v_base.index_select(0, active_index) - velocity
             )
             guided.index_add_(0, active_index, contribution)
+    if guided is None:
+        raise RuntimeError("The conditioned velocity of the rollout step was not evaluated.")
     return guided
 
 
@@ -302,7 +314,7 @@ def compute_teacher_meanflow_target(
             update_mask = chunk_latent_mask[:, :, None].float()
 
             untagged = tag_active = None
-            if tag_needed:
+            if tag_needed and untagged_tokens is not None:
                 untagged = tuple(value[chunk_start:chunk_end] for value in untagged_tokens)
                 # A dropped transcript or a rollout whose steps never carry a tag
                 # coefficient needs no additional teacher encoding.
@@ -330,7 +342,7 @@ def compute_teacher_meanflow_target(
                     weights[name] = (
                         in_window.float() * active_by_name[name].float() * scale_by_name[name]
                     )
-                if branches.tag_source is not None:
+                if branches.tag_source is not None and tag_active is not None:
                     # text*(full-null) + (tag_t-text_t)*(full-plain)
                     weights["tag"] = tag_active.float() * _tag_coefficient(
                         guidance, text_scale, tau

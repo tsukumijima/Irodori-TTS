@@ -8,7 +8,7 @@ model predicts the velocity ``noise - x0``.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import NamedTuple
 
@@ -18,6 +18,8 @@ from .conditions import CONDITION_NAMES, Conditions
 from .guidance import CfgGuidance
 from .model import ContextKV, TextToLatentRFDiT
 from .speaker_inversion import SPEAKER_INVERSION_UNCOND_MODES
+from .waveex import WaveExBuffer, WaveExConfig
+
 
 # Sampling starts just below t=1.
 _INITIAL_T = 0.999
@@ -132,10 +134,24 @@ def scale_speaker_kv(
         v_speaker.mul_(scale)
 
 
-def _time_schedule(
+def compute_time_schedule(
     num_steps: int, mode: str, sway_coeff: float, device: torch.device
 ) -> torch.Tensor:
-    """Flow times of the Euler steps, (num_steps + 1,), strictly decreasing to 0."""
+    """Flow times of the Euler steps, (num_steps + 1,), strictly decreasing to 0.
+
+    Args:
+        num_steps (int): Number of Euler steps.
+        mode (str): ``"linear"`` or ``"sway"`` (F5-TTS-style Sway Sampling).
+        sway_coeff (float): Sway Sampling coefficient; used only by ``"sway"``.
+        device (torch.device): Device of the returned schedule.
+
+    Returns:
+        torch.Tensor: Float32 flow times from just below 1 down to 0, shape (num_steps + 1,).
+
+    Raises:
+        ValueError: If the mode is unknown, ``sway_coeff`` is not finite, or the schedule is
+            not strictly decreasing.
+    """
     mode_norm = str(mode).strip().lower()
     sway_coeff_value = float(sway_coeff)
     if not math.isfinite(sway_coeff_value):
@@ -156,19 +172,166 @@ def _time_schedule(
     return t_schedule
 
 
-def _tag_coefficients(guidance: CfgGuidance, text_scale: float, times: list[float]) -> list[float]:
+def compute_tag_coefficients(
+    guidance: CfgGuidance, text_scale: float, times: Sequence[float]
+) -> list[float]:
     """Per-step coefficient of the tag difference (full - untagged).
 
     text*(full-null) + (tag_t-text_t)*(full-untagged) decomposes text CFG into
     text_t*(untagged-null) + tag_t*(full-untagged), with per-step scales that are zero
     outside each interval. This is (tag_t - text_t).
+
+    Args:
+        guidance (CfgGuidance): Scales and intervals of the conditions.
+        text_scale (float): Text scale actually applied (0 when text is not guided).
+        times (Sequence[float]): Flow time of each step.
+
+    Returns:
+        list[float]: The coefficient of each step, zero where neither interval applies.
     """
+    if not math.isfinite(float(guidance.scale_tag)):
+        raise ValueError(f"cfg_scale_tag must be finite, got {guidance.scale_tag!r}.")
+    if not math.isfinite(float(text_scale)):
+        raise ValueError(f"text_scale must be finite, got {text_scale!r}.")
     tag_start = guidance.tag_start
     return [
         (guidance.scale_tag if tag_start <= t_value <= guidance.max_t else 0.0)
         - (text_scale if guidance.min_t <= t_value <= guidance.max_t else 0.0)
         for t_value in times
     ]
+
+
+def drop_speaker_condition(cond: Conditions) -> Conditions:
+    """The speaker-unconditional branch of classifier-free guidance.
+
+    The preceding audio of a continuation carries the same speaker identity as the
+    reference, so it is masked too, but only in the rows that actually have a speaker:
+    a row without a reference keeps its preceding audio on this branch, exactly like on
+    the conditioned branch.
+
+    Args:
+        cond (Conditions): The conditioned branch.
+
+    Returns:
+        Conditions: ``cond`` with the speaker mask cleared, and the prefix mask cleared in
+        every row whose speaker mask had a valid token.
+    """
+    has_speaker_row = cond.speaker_mask.any(dim=1, keepdim=True)
+    return replace(cond.drop("speaker"), prefix_mask=cond.prefix_mask & ~has_speaker_row)
+
+
+def resolve_guidance_scales(guidance: CfgGuidance, cond: Conditions) -> dict[str, float]:
+    """The conditions to guide and their scales.
+
+    A condition is guided only if its scale is positive and some row has it. The tag term
+    is not part of the result: it needs the transcript without tags, which only the
+    caller has (see :func:`sample_euler_rf_cfg`).
+
+    Args:
+        guidance (CfgGuidance): Scales and intervals of the conditions.
+        cond (Conditions): The conditioned branch.
+
+    Returns:
+        dict[str, float]: Scale of each guided condition, in the order of ``CONDITION_NAMES``.
+
+    Raises:
+        ValueError: If an interval bound of ``guidance`` is not finite.
+    """
+    for name in ("min_t", "max_t", "min_t_voice", "min_t_style", "min_t_tag"):
+        value = getattr(guidance, name)
+        if not math.isfinite(float(value)):
+            raise ValueError(f"cfg_{name} must be finite, got {value!r}.")
+    for name in (*CONDITION_NAMES, "tag"):
+        scale = getattr(guidance, "scale_" + name)
+        if not math.isfinite(float(scale)):
+            raise ValueError(f"cfg_scale_{name} must be finite, got {scale!r}.")
+    return {
+        name: float(getattr(guidance, "scale_" + name))
+        for name in CONDITION_NAMES
+        if getattr(guidance, "scale_" + name) > 0 and bool(getattr(cond, name + "_mask").any())
+    }
+
+
+def resolve_active_guidance_per_step(
+    guidance: CfgGuidance,
+    scales: Mapping[str, float],
+    tag_coefficients: Sequence[float],
+    times: Sequence[float],
+) -> list[tuple[str, ...]]:
+    """The conditions guided at each step.
+
+    A condition is active on its own interval (voice and style start later, see
+    ``CfgGuidance``); the tag term is active where its coefficient is nonzero.
+
+    Args:
+        guidance (CfgGuidance): Scales and intervals of the conditions.
+        scales (Mapping[str, float]): The guided conditions (:func:`resolve_guidance_scales`),
+            plus ``"tag"`` when the tag term has its own branch.
+        tag_coefficients (Sequence[float]): Coefficient of the tag term at each step
+            (:func:`compute_tag_coefficients`).
+        times (Sequence[float]): Flow time of each step.
+
+    Returns:
+        list[tuple[str, ...]]: The active condition names of each step, in the order of
+        ``scales``.
+    """
+    min_t = {
+        "text": float(guidance.min_t),
+        "speaker": float(guidance.min_t),
+        "voice": float(guidance.min_t_voice),
+        "style": float(guidance.min_t_style),
+    }
+    return [
+        tuple(
+            name
+            for name in scales
+            if (
+                tag_coefficients[i] != 0.0
+                if name == "tag"
+                else min_t[name] <= t_value <= guidance.max_t
+            )
+        )
+        for i, t_value in enumerate(times)
+    ]
+
+
+def combine_guided_velocity(
+    velocities: torch.Tensor,
+    names: Sequence[str],
+    scales: Mapping[str, float],
+    tag_coefficient: float,
+) -> torch.Tensor:
+    """The guided velocity from the velocities of one conditioned and several dropped
+    branches.
+
+    ``velocities`` holds ``1 + len(names)`` blocks of B rows along the batch axis: the
+    conditioned branch, then the branch that drops each of ``names`` in that order. Each
+    dropped branch adds ``scale * (conditioned - dropped)``; the tag branch takes
+    ``tag_coefficient`` instead of a scale.
+
+    Args:
+        velocities (torch.Tensor): Velocities, ((1 + len(names)) * B, ...).
+        names (Sequence[str]): The condition dropped by each block after the first.
+        scales (Mapping[str, float]): Scale of each guided condition.
+        tag_coefficient (float): Coefficient of the tag term at this step.
+
+    Returns:
+        torch.Tensor: The guided velocity, (B, ...).
+
+    Raises:
+        ValueError: If the batch axis does not split into ``1 + len(names)`` equal blocks.
+    """
+    blocks = 1 + len(names)
+    if velocities.shape[0] % blocks:
+        raise ValueError(
+            f"velocities must hold {blocks} blocks of equal size, got {velocities.shape[0]} rows."
+        )
+    conditioned, *dropped = velocities.split(velocities.shape[0] // blocks, dim=0)
+    velocity = conditioned
+    for name, dropped_velocity in zip(names, dropped, strict=True):
+        scale = tag_coefficient if name == "tag" else scales[name]
+        velocity = velocity + scale * (conditioned - dropped_velocity)
+    return velocity
 
 
 class _PackedBranches(NamedTuple):
@@ -275,6 +438,7 @@ def sample_euler_rf_cfg(
     t_schedule_mode: str = "linear",
     sway_coeff: float = -1.0,
     step_callback: Callable[[int, int], None] | None = None,
+    waveex: WaveExConfig | None = None,
 ) -> torch.Tensor:
     """
     Euler sampling over the RF ODE with CFG on text, speaker, voice and style.
@@ -299,6 +463,10 @@ def sample_euler_rf_cfg(
     step_callback, when given, is called as (completed_steps, num_steps) before each step and
     once after the last one. An exception it raises aborts sampling.
 
+    ``waveex`` (when enabled) evaluates the model only at its ODE step indices and predicts
+    the latent of the other steps by wavelet-guided extrapolation of the preceding latents
+    (see :mod:`irodori_tts.waveex`).
+
     Returns:
       latent sequence, shape (B, S, latent_dim)
     """
@@ -316,14 +484,14 @@ def sample_euler_rf_cfg(
             dtype=dtype,
         )
     else:
+        # External noise has no per-call generator for speaker noise.
         x_t = initial_noise.to(device=device, dtype=dtype)
+        rng, rng_device = None, device
     if truncation_factor is not None:
         x_t = x_t * float(truncation_factor)
 
-    for name in ("min_t", "max_t", "min_t_voice", "min_t_style", "min_t_tag"):
-        value = getattr(guidance, name)
-        if not math.isfinite(float(value)):
-            raise ValueError(f"cfg_{name} must be finite, got {value!r}.")
+    # Guided conditions with their scales; the tag term is added below.
+    scales = resolve_guidance_scales(guidance, cond)
     speaker_uncond_mode = str(speaker_uncond_mode).strip().lower()
     if speaker_uncond_mode not in SPEAKER_INVERSION_UNCOND_MODES:
         raise ValueError(
@@ -343,17 +511,13 @@ def sample_euler_rf_cfg(
         )
     independent = cfg_guidance_mode == "independent"
 
-    t_schedule = _time_schedule(num_steps, t_schedule_mode, sway_coeff, device)
+    t_schedule = compute_time_schedule(num_steps, t_schedule_mode, sway_coeff, device)
     times = t_schedule[:-1].tolist()
 
-    # Guided conditions with their scales, and the branch that drops each of them.
-    scales = {
-        name: float(getattr(guidance, "scale_" + name))
-        for name in CONDITION_NAMES
-        if getattr(guidance, "scale_" + name) > 0 and bool(getattr(cond, name + "_mask").any())
-    }
+    # The branch that drops each condition.
     dropped = {name: cond.drop(name) for name in CONDITION_NAMES}
-    tag_coefs = _tag_coefficients(guidance, scales.get("text", 0.0), times)
+    dropped["speaker"] = drop_speaker_condition(cond)
+    tag_coefs = compute_tag_coefficients(guidance, scales.get("text", 0.0), times)
     # Rows of the tag branch when only some rows have tags; None: all rows.
     tag_rows = None
     if untagged_text is not None and any(tag_coefs):
@@ -369,35 +533,15 @@ def sample_euler_rf_cfg(
         noise = torch.randn(cond.speaker.shape, device=rng_device, dtype=dtype, generator=rng).to(
             device
         )
-        # Replace only valid speaker tokens. Missing references and padding stay masked.
+        # Replace only valid speaker tokens. Missing references and padding stay masked;
+        # the preceding audio stays masked as in drop_speaker_condition().
         dropped["speaker"] = replace(
-            cond,
+            dropped["speaker"],
             speaker=noise * cond.speaker.std().clamp_min(1e-6),
             speaker_mask=cond.speaker_mask,
         )
-    # Prefix audio carries the same speaker identity, so mask it on the
-    # speaker-unconditional branch for rows that actually have a speaker reference.
-    has_speaker_row = cond.speaker_mask.any(dim=1, keepdim=True)
-    dropped["speaker"] = replace(
-        dropped["speaker"],
-        prefix_mask=cond.prefix_mask & ~has_speaker_row,
-    )
 
-    # Conditions guided at each step; the tag term is active where its coefficient is nonzero.
-    min_t = {
-        "text": float(guidance.min_t),
-        "speaker": float(guidance.min_t),
-        "voice": float(guidance.min_t_voice),
-        "style": float(guidance.min_t_style),
-    }
-    active_per_step = [
-        tuple(
-            name
-            for name in scales
-            if (tag_coefs[i] != 0.0 if name == "tag" else min_t[name] <= t_value <= guidance.max_t)
-        )
-        for i, t_value in enumerate(times)
-    ]
+    active_per_step = resolve_active_guidance_per_step(guidance, scales, tag_coefs, times)
     # Both text differences belong to the same turn in alternating mode.
     alternating_names = [
         name for name in CONDITION_NAMES if name in scales or (name == "text" and "tag" in scales)
@@ -423,8 +567,34 @@ def sample_euler_rf_cfg(
             scale_speaker_kv(kv, float(speaker_kv_scale), speaker_kv_max_layers)
     speaker_kv_active = speaker_kv_scale is not None
 
+    # WaveEx extrapolates from ODE outputs only, excluding the initial noise.
+    waveex_buffer = WaveExBuffer(waveex) if waveex is not None and waveex.enabled else None
+    waveex_ode_indices = (
+        waveex.resolve_ode_step_indices(num_steps)
+        if waveex is not None and waveex_buffer is not None
+        else set()
+    )
+    waveex_min_history = max(2, int(waveex.history_size)) if waveex is not None else 0
+
+    def restore_speaker_kv(t_value: torch.Tensor, t_next_value: torch.Tensor) -> None:
+        # Undo scaling as the sampler crosses the lower time bound.
+        nonlocal speaker_kv_active
+        if (
+            speaker_kv_active
+            and speaker_kv_min_t is not None
+            and (t_next_value < speaker_kv_min_t)
+            and (t_value >= speaker_kv_min_t)
+        ):
+            for kv in context_kv.values():
+                scale_speaker_kv(kv, 1.0 / float(speaker_kv_scale), speaker_kv_max_layers)
+            speaker_kv_active = False
+
     def evaluate(name, x, tau, mask):
         return model.velocity(x.to(dtype), tau, bundles[name], mask, context_kv=context_kv[name])
+
+    def fill_untagged_rows(full: torch.Tensor, plain: torch.Tensor) -> torch.Tensor:
+        # Reuse the conditional velocity for rows without tags to cancel their tag delta.
+        return full.index_copy(0, tag_rows, plain) if tag_rows is not None else plain
 
     if rf_cuda_graph and device.type == "cuda" and torch.version.hip is None:
         evaluate = _cuda_graph_evaluator(evaluate, device)
@@ -437,19 +607,15 @@ def sample_euler_rf_cfg(
             x_t.repeat(mult, 1, 1) if pack.rows is None else x_t[pack.rows],
             tt.repeat(mult) if pack.rows is None else tt[pack.rows],
             pack.latent_mask,
-        ).split(pack.sizes, dim=0)
-        v = velocities[0]
-        for name, dropped_velocity in zip(active, velocities[1:], strict=True):
-            scale = tag_coefs[i] if name == "tag" else scales[name]
-            if name == "tag" and tag_rows is not None:
-                correction = scale * (velocities[0][tag_rows] - dropped_velocity)
-                v = v.index_add(0, tag_rows, correction)
-            else:
-                v = v + scale * (velocities[0] - dropped_velocity)
-        return v
+        )
+        if pack.rows is not None:
+            # The tag branch holds the tagged rows only; widen it to every row.
+            head, plain = velocities.split([sum(pack.sizes[:-1]), pack.sizes[-1]], dim=0)
+            velocities = torch.cat((head, fill_untagged_rows(head[:batch_size], plain)))
+        return combine_guided_velocity(velocities, active, scales, tag_coefs[i])
 
     def alternating_velocity(i, active, x_t, tt):
-        full = v = evaluate("cond", x_t, tt, latent_mask)
+        full = evaluate("cond", x_t, tt, latent_mask)
         # Alternate among the conditions guided at this step, so a condition
         # outside its interval never takes the turn of an active one. The tag
         # term rides on the text turn.
@@ -459,22 +625,37 @@ def sample_euler_rf_cfg(
             if name in active or (name == "text" and "tag" in active)
         ]
         name = turns[i % len(turns)]
-        if name in active:
-            v = v + scales[name] * (full - evaluate(name, x_t, tt, latent_mask))
+        names = [name] if name in active else []
+        branches = [full] + [evaluate(name, x_t, tt, latent_mask) for name in names]
         if name == "text" and "tag" in active:
+            names.append("tag")
             if tag_rows is None:
-                v = v + tag_coefs[i] * (full - evaluate("tag", x_t, tt, latent_mask))
+                branches.append(evaluate("tag", x_t, tt, latent_mask))
             else:
                 plain = evaluate("tag", x_t[tag_rows], tt[tag_rows], latent_mask[tag_rows])
-                v = v.index_add(0, tag_rows, tag_coefs[i] * (full[tag_rows] - plain))
-        return v
+                branches.append(fill_untagged_rows(full, plain))
+        return combine_guided_velocity(torch.cat(branches), names, scales, tag_coefs[i])
 
     for i in range(num_steps):
         if step_callback is not None:
             step_callback(i, num_steps)
         t = t_schedule[i]
         t_next = t_schedule[i + 1]
-        tt = torch.full((batch_size,), t, device=device, dtype=dtype)
+        if (
+            waveex_buffer is not None
+            and i not in waveex_ode_indices
+            and len(waveex_buffer) >= waveex_min_history
+        ):
+            x_t = waveex_buffer.predict_next()
+            waveex_buffer.push(x_t)
+            restore_speaker_kv(t, t_next)
+            continue
+        # v4 embeds the FP32 schedule before casting the embedding to the model dtype.
+        tt = (
+            t.expand(batch_size)
+            if model.is_v4
+            else torch.full((batch_size,), t, device=device, dtype=dtype)
+        )
 
         active = active_per_step[i]
         if not active:
@@ -493,17 +674,11 @@ def sample_euler_rf_cfg(
                 rescale_sigma=float(rescale_sigma),
             )
 
-        if (
-            speaker_kv_active
-            and speaker_kv_min_t is not None
-            and (t_next < speaker_kv_min_t)
-            and (t >= speaker_kv_min_t)
-        ):
-            for kv in context_kv.values():
-                scale_speaker_kv(kv, 1.0 / float(speaker_kv_scale), speaker_kv_max_layers)
-            speaker_kv_active = False
+        restore_speaker_kv(t, t_next)
 
         x_t = x_t + v * (t_next - t)
+        if waveex_buffer is not None:
+            waveex_buffer.push(x_t)
 
     if step_callback is not None:
         step_callback(num_steps, num_steps)
