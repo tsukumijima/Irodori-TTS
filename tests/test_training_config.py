@@ -91,6 +91,8 @@ OPTION_FIELDS = {
     "--lora-modules-to-save": "lora_modules_to_save",
     "--seed": "seed",
     "--ddp-find-unused-parameters": "ddp_find_unused_parameters",
+    "--manifest-metadata-path": "manifest_metadata_path",
+    "--manifest-label-filter": "manifest_label_filter",
 }
 
 

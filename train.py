@@ -16,9 +16,10 @@ import torch
 import torch.distributed as dist
 
 from irodori_tts.config import ModelConfig, TrainConfig, dump_configs
+from irodori_tts.lora import train_config_uses_lora
 from irodori_tts.progress import TrainProgress
 from irodori_tts.training.checkpoint_init import load_run_base
-from irodori_tts.training.checkpoints import CheckpointRetention
+from irodori_tts.training.checkpoints import CheckpointRetention, build_lora_metadata
 from irodori_tts.training.cli import load_run_config, parse_args
 from irodori_tts.training.config_checks import (
     configure_tf32,
@@ -174,6 +175,11 @@ def run_training(
         start=start,
         progress=progress,
         wandb_run=wandb_run,
+        lora_metadata=(
+            build_lora_metadata(train_cfg, base_init=training_model.base_init)
+            if train_config_uses_lora(train_cfg)
+            else None
+        ),
     ).train()
 
 

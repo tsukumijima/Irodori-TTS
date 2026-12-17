@@ -9,6 +9,7 @@ A run saves one of three forms, chosen by the config:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -42,6 +43,50 @@ DATALOADER_STATE_KEY = "dataloader_state"
 RUNTIME_STATE_KEY = "runtime_state"
 
 
+def build_lora_metadata(
+    train_cfg: TrainConfig, *, base_init: dict[str, Any] | None
+) -> dict[str, Any]:
+    """
+    LoRA アダプターと一緒に保存する `irodori_lora_metadata.json` の内容を作る。
+
+    基準チェックポイントと学習データの対応を追跡できるように、
+    マニフェストのパスと SHA-256 を記録する。
+    メタデータやラベルの絞り込み条件を指定した場合は、その内容も保存する。
+
+    Args:
+        train_cfg (TrainConfig): 学習設定
+        base_init (dict | None): 基準チェックポイントの記録 (なければ None)
+
+    Returns:
+        dict[str, Any]: `irodori_lora_metadata.json` へ書き込む内容
+
+    Raises:
+        ValueError: `manifest_metadata_path` の内容が JSON オブジェクトでない場合
+    """
+
+    manifest_metadata: dict[str, Any] = {}
+    if train_cfg.manifest_metadata_path is not None and train_cfg.manifest_metadata_path.strip():
+        payload = json.loads(Path(train_cfg.manifest_metadata_path).read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError(
+                f"Metadata file must contain a JSON object: {train_cfg.manifest_metadata_path}"
+            )
+        manifest_metadata = payload
+    manifest_sha256 = None
+    if train_cfg.manifest_path:
+        with Path(train_cfg.manifest_path).open("rb") as handle:
+            manifest_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+    return {
+        "base_init": base_init,
+        "manifest": {
+            "path": train_cfg.manifest_path,
+            "sha256": manifest_sha256,
+            "metadata": manifest_metadata,
+        },
+        "label_filter": train_cfg.manifest_label_filter,
+    }
+
+
 def save_checkpoint(
     path: str | Path,
     model: torch.nn.Module,
@@ -54,6 +99,7 @@ def save_checkpoint(
     base_init: dict[str, Any] | None = None,
     dataloader_state: dict[str, Any] | None = None,
     runtime_state: dict[str, Any] | None = None,
+    lora_metadata: dict[str, Any] | None = None,
 ) -> None:
     """Write a checkpoint in the form the config asks for (see the module docstring).
 
@@ -76,8 +122,10 @@ def save_checkpoint(
             )
         model.save_pretrained(path)
         dump_configs(path / "config.json", model_cfg, train_cfg)
+
+        metadata = {"base_init": base_init} if lora_metadata is None else lora_metadata
         (path / LORA_METADATA_NAME).write_text(
-            json.dumps({"base_init": base_init}, ensure_ascii=False, indent=2),
+            json.dumps(metadata, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         torch.save(

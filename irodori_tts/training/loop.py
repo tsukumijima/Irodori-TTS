@@ -129,8 +129,10 @@ class Trainer:
         start: ResumePosition,
         progress: TrainProgress,
         wandb_run=None,
+        lora_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.model_cfg = model_cfg
+        self.lora_metadata = lora_metadata
         self.train_cfg = train_cfg
         self.raw_model = training_model.raw_model
         self.model = training_model.model
@@ -347,6 +349,7 @@ class Trainer:
             base_init=self.base_init,
             dataloader_state=dataloader_state,
             runtime_state=runtime_state,
+            lora_metadata=self.lora_metadata,
         )
 
     def _save_periodic_checkpoint(self) -> None:

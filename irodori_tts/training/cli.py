@@ -331,6 +331,16 @@ def build_parser() -> argparse.ArgumentParser:
             "Use 'auto' to save duration_predictor for duration-enabled models, or 'none' to disable."
         ),
     )
+    parser.add_argument(
+        "--manifest-metadata-path",
+        default=None,
+        help="JSON object file recorded in the metadata of saved LoRA adapters.",
+    )
+    parser.add_argument(
+        "--manifest-label-filter",
+        default=None,
+        help="Description of the manifest selection, recorded in the metadata of LoRA adapters.",
+    )
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument(
         "--ddp-find-unused-parameters",

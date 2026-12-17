@@ -254,6 +254,9 @@ class TrainConfig:
     # Modules trained in full and saved with the adapter: a comma-separated string or a
     # list of names, "auto" (the Duration Predictor, if the model has one), or null.
     lora_modules_to_save: str | list[str] | None = "auto"
+    # Dataset provenance for exported LoRA adapters
+    manifest_metadata_path: str | None = None
+    manifest_label_filter: str | None = None
     seed: int = 0
 
     @property
