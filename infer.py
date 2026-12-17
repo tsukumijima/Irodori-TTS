@@ -146,7 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add(
         runtime,
         "model_precision",
-        choices=["fp32", "bf16"],
+        choices=["fp32", "bf16", "fp16"],
         help="Model precision for weights/compute.",
     )
     _add_flag(
@@ -168,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add(
         runtime,
         "codec_precision",
-        choices=["fp32", "bf16"],
+        choices=["fp32", "bf16", "fp16"],
         help="Codec precision for weights/compute.",
     )
     _add_flag(

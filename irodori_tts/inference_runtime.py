@@ -143,7 +143,7 @@ class RuntimeKey:
 
     ``checkpoint`` is a local ``.safetensors`` or ``.pt`` path (see
     :func:`download_hf_checkpoint` for a Hugging Face source). Devices are names such as
-    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``; precisions are ``fp32`` or ``bf16``.
+    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``; CUDA supports ``fp32``, ``bf16`` and ``fp16``.
     """
 
     checkpoint: str
@@ -286,7 +286,7 @@ class InferenceRuntime:
         if (
             offload_model
             and not key.pin_memory
-            and model_dtype == torch.bfloat16
+            and model_dtype in (torch.bfloat16, torch.float16)
             and not is_torchao_quantized_state_dict(checkpoint.state)
             and any(t.dtype == torch.float32 for t in checkpoint.state.values())
         ):

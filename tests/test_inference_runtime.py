@@ -198,34 +198,40 @@ class RuntimeTests(unittest.TestCase):
             self.assertFalse(original_tensors)
             return build_model(checkpoint)
 
-        key = RuntimeKey(
-            checkpoint="model.safetensors",
-            model_device="cuda",
-            codec_device="cuda",
-            model_precision="bf16",
-            low_vram=True,
-            pin_memory=False,
-        )
-        with (
-            patch("irodori_tts.inference_runtime.load_checkpoint", load),
-            patch("irodori_tts.inference_runtime.build_model", build),
-            patch("irodori_tts.inference_runtime.resolve_runtime_device", side_effect=torch.device),
-            patch("irodori_tts.inference_runtime.load_tokenizer"),
-            patch("irodori_tts.inference_runtime.SilentCipherWatermarker"),
-            patch.object(DACVAECodec, "load") as load_codec,
-            patch.object(InferenceRuntime, "_release_cuda_cache"),
-            patch.object(InferenceRuntime, "_pin_for_upload") as pin,
-        ):
-            load_codec.return_value.latent_dim = source.cfg.latent_dim
-            runtime = InferenceRuntime.from_key(key)
-        pin.assert_not_called()
-        load_codec.return_value.park_weights.assert_called_once_with()
-        weights = runtime.model.state_dict()
-        for name, original in source.state_dict().items():
-            expected = original.bfloat16() if original.is_floating_point() else original
-            actual = weights[name]
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            self.assertNotEqual(actual.data_ptr(), original.data_ptr(), name)
+        for precision, dtype in (("bf16", torch.bfloat16), ("fp16", torch.float16)):
+            key = RuntimeKey(
+                checkpoint="model.safetensors",
+                model_device="cuda",
+                codec_device="cuda",
+                model_precision=precision,
+                codec_precision=precision,
+                low_vram=True,
+                pin_memory=False,
+            )
+            with (
+                self.subTest(precision=precision),
+                patch("irodori_tts.inference_runtime.load_checkpoint", load),
+                patch("irodori_tts.inference_runtime.build_model", build),
+                patch(
+                    "irodori_tts.inference_runtime.resolve_runtime_device", side_effect=torch.device
+                ),
+                patch("irodori_tts.inference_runtime.load_tokenizer"),
+                patch("irodori_tts.inference_runtime.SilentCipherWatermarker"),
+                patch.object(DACVAECodec, "load") as load_codec,
+                patch.object(InferenceRuntime, "_release_cuda_cache"),
+                patch.object(InferenceRuntime, "_pin_for_upload") as pin,
+            ):
+                load_codec.return_value.latent_dim = source.cfg.latent_dim
+                runtime = InferenceRuntime.from_key(key)
+                pin.assert_not_called()
+                load_codec.return_value.park_weights.assert_called_once_with()
+                self.assertEqual(load_codec.call_args.kwargs["dtype"], dtype)
+                weights = runtime.model.state_dict()
+                for name, original in source.state_dict().items():
+                    expected = original.to(dtype) if original.is_floating_point() else original
+                    actual = weights[name]
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    self.assertNotEqual(actual.data_ptr(), original.data_ptr(), name)
 
     def test_low_vram_can_use_pageable_memory(self):
         module = torch.nn.Linear(2, 2)

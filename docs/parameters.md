@@ -382,11 +382,11 @@ reports that in the result's `messages`.
 | `checkpoint` | - | (required) | Local path of the checkpoint (`.safetensors` or `.pt`). `infer.py` fills it from `--checkpoint` or from the download of `--hf-checkpoint`. |
 | `model_device` | `--model-device` | (required) | Device of the model: `cuda`, `cuda:1`, `mps`, `xpu`, `cpu`. `infer.py` defaults to the best available device. |
 | `codec_repo` | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | The DACVAE codec: a Hugging Face repository with `weights.pth` (downloaded on first use), or a local path. |
-| `model_precision` | `--model-precision` | `fp32` | `fp32` or `bf16` (CUDA and XPU only). For a quantized checkpoint this sets the layers that are not quantized. |
+| `model_precision` | `--model-precision` | `fp32` | `fp32`, `bf16` (CUDA and XPU), or `fp16` (CUDA only). For a quantized checkpoint this sets the layers that are not quantized. |
 | `low_vram` | `--low-vram` / `--no-low-vram` | `False` | Stage the model and codec from system RAM for their CUDA phases. Requires a CUDA model or codec. Transfers trade synthesis time for lower GPU residency. |
 | `pin_memory` | `--pin-memory` / `--no-pin-memory` | `True` | Use page-locked system RAM for faster CUDA transfers of ordinary (non-quantized) weights in low-VRAM mode. Disable to reduce host memory use. Has no effect without `--low-vram`. |
 | `codec_device` | `--codec-device` | `cpu` | Device of the codec. The dataclass default is `cpu`; `infer.py` defaults to the best available device. |
-| `codec_precision` | `--codec-precision` | `fp32` | `fp32` or `bf16`. |
+| `codec_precision` | `--codec-precision` | `fp32` | `fp32`, `bf16` (CUDA and XPU), or `fp16` (CUDA only). |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
 | `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `None` | Split rare long tokens in the transcript only. The default enables splitting on v4 and v4.1 with the `sbintuitions/modernbert-ja-310m` tokenizer and leaves it off on v5. Explicitly enabling it with another tokenizer is an error. |

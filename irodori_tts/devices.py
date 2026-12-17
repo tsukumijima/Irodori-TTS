@@ -73,13 +73,15 @@ def default_runtime_device() -> str:
 def list_available_runtime_precisions(device: str | torch.device) -> list[str]:
     """Precision names usable on ``device``."""
     resolved = resolve_runtime_device(device)
-    if resolved.type in ("cuda", "xpu"):
+    if resolved.type == "cuda":
+        return ["fp32", "bf16", "fp16"]
+    if resolved.type == "xpu":
         return ["fp32", "bf16"]
     return ["fp32"]
 
 
 def resolve_runtime_dtype(*, precision: str, device: torch.device) -> torch.dtype:
-    """The floating-point dtype of a precision name (``fp32`` or ``bf16``) on ``device``."""
+    """The floating-point dtype of a precision name on ``device``."""
     mode = str(precision).strip().lower()
     if mode == "fp32":
         return torch.float32
@@ -87,7 +89,11 @@ def resolve_runtime_dtype(*, precision: str, device: torch.device) -> torch.dtyp
         if device.type not in ("cuda", "xpu"):
             raise ValueError("precision='bf16' currently requires CUDA or XPU device.")
         return torch.bfloat16
-    raise ValueError(f"Unsupported precision={precision!r}. Expected one of: fp32, bf16.")
+    if mode == "fp16":
+        if device.type != "cuda":
+            raise ValueError("precision='fp16' requires a CUDA device.")
+        return torch.float16
+    raise ValueError(f"Unsupported precision={precision!r}. Expected one of: fp32, bf16, fp16.")
 
 
 def move_module(
