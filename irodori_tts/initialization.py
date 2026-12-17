@@ -37,8 +37,8 @@ def load_base_checkpoint(path: str | Path) -> LoadedCheckpoint:
     v4.1 weights (``.safetensors``).
 
     The model config is type-checked and returned as stored (see
-    :func:`read_source_model_config`). The inference settings of an exported file are not
-    read (``train_config`` is None): a run takes its settings from its own config.
+    :func:`read_source_model_config`). Keep the inference settings alongside the weights:
+    a Speaker Inversion run needs the reference limit of its frozen base.
     Quantized checkpoints are rejected; they are for inference only.
     """
     path = Path(path)
@@ -57,10 +57,12 @@ def load_base_checkpoint(path: str | Path) -> LoadedCheckpoint:
             "--init-checkpoint. Train LoRA against the matching full-precision base model, "
             "then merge and quantize it for inference."
         )
-    model_config, _ = split_export_config(flat_config)
+    model_config, inference_config = split_export_config(flat_config)
     with naming_checkpoint(path):
         read_source_model_config(model_config, section=SAFETENSORS_CONFIG_KEY)
-    return LoadedCheckpoint(load_safetensors_state(path), model_config, None, text_encoder_config)
+    return LoadedCheckpoint(
+        load_safetensors_state(path), model_config, inference_config or None, text_encoder_config
+    )
 
 
 # What a v4.1 model config must say for its weights to fit the v5 layout.

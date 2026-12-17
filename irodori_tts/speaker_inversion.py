@@ -43,7 +43,8 @@ def speaker_token_limit(
     ref_max_seconds: float,
     frames_per_second: float,
     speaker_patch_size: int,
-    complete_patches_only: bool,
+    latent_patch_size: int = 1,
+    complete_patches_only: bool = True,
 ) -> int | None:
     """
     話者条件として受け付けられる最大トークン数を返す。
@@ -52,7 +53,8 @@ def speaker_token_limit(
         ref_max_seconds (float): 参照音声の上限秒数 (0 以下は上限なし)
         frames_per_second (float): 潜在表現の 1 秒あたりのフレーム数
         speaker_patch_size (int): Speaker Encoder のパッチサイズ
-        complete_patches_only (bool): パッチに満たない末尾を使わないモデル (v4.1) なら True、末尾も1パッチとして使うモデル (v5) なら False
+        latent_patch_size (int): 話者エンコーダーへ渡す潜在表現のパッチサイズ
+        complete_patches_only (bool): v4 系では末尾の不完全なパッチを除き、v5 では1パッチに数える
 
     Returns:
         int | None: 参照音声の最大パッチ数に、先頭へ追加される平均トークン 1 個を足した数 (上限なしなら None)
@@ -61,12 +63,10 @@ def speaker_token_limit(
     if ref_max_seconds <= 0:
         return None
     # 参照音声の処理と同じくフレーム数を切り上げ、モデルのパッチ化と同じ規則でパッチ数を数える
-    latent_frames = math.ceil(ref_max_seconds * frames_per_second)
-    if complete_patches_only:
-        latent_patches = latent_frames // int(speaker_patch_size)
-    else:
-        latent_patches = math.ceil(latent_frames / int(speaker_patch_size))
-    return latent_patches + 1
+    frames = math.ceil(ref_max_seconds * frames_per_second)
+    patch_size = latent_patch_size * speaker_patch_size
+    patches = frames // patch_size if complete_patches_only else math.ceil(frames / patch_size)
+    return patches + 1
 
 
 def is_speaker_inversion_safetensors_path(path: str | Path) -> bool:
