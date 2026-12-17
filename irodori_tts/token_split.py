@@ -10,6 +10,11 @@ pieces ("浦和|レッ|ズ"). The input text itself is never rewritten.
 Rule (threshold measured on the modernbert-ja-310m score scale, so it is only
 available for models that use that tokenizer):
 - disable tokens with >= 4 characters and log-prob score <= -13,
+- disable non-ASCII, non-hiragana tokens with >= 6 characters when score <= -11.5,
+  and always disable >= 6-char kanji-containing tokens with no hiragana,
+- disable tokens listed in FORCE_DISABLE_TOKENS so Unigram re-segments across
+  their boundary into shorter, well-trained pieces (e.g. "新型コロナウイル"
+  inside "新型コロナウイルス" -> "新型コロナ|ウイルス"),
 - except hiragana-only tokens (splitting them does not change the reading but
   breaks prosody) and KEEP_TOKENS,
 - FORCE_SPLITS lists frequent tokens above the threshold that are still misread,
@@ -36,6 +41,8 @@ from .text_normalization import ANNOTATION_TAG_PATTERN
 SPLIT_TOKENIZER_REPO = "sbintuitions/modernbert-ja-310m"
 SCORE_THRESHOLD = -13.0
 MIN_SPLIT_CHARS = 4
+LONG_TOKEN_MIN_CHARS = 6
+LONG_TOKEN_SCORE_THRESHOLD = -11.5
 
 # Below the threshold, but misread once split (or the split breaks prosody).
 KEEP_TOKENS = frozenset(
@@ -80,6 +87,19 @@ KEEP_TOKENS = frozenset(
         "産婦人科",
         "行方不明",
         "直射日光",
+        "四日市",
+    }
+)
+
+# Above the threshold, but cut across a word boundary so disabling them lets Unigram
+# recover clean frequent sub-words (e.g. "新型コロナ|ウイルス" instead of "新型コロナウイル|ス").
+# "市南区" splits municipality-ward boundaries like "横浜市南区" into "横浜|市南区", so disabling it
+# restores "横浜市|南区".
+FORCE_DISABLE_TOKENS = frozenset(
+    {
+        "新型コロナウイル",
+        "コミュニケーショ",
+        "市南区",
     }
 )
 
@@ -158,17 +178,41 @@ FORCE_SPLITS = {
 }
 
 _HIRAGANA_ONLY = re.compile(r"[ぁ-ゖゝゞー]+")
+_HAS_HIRAGANA = re.compile(r"[ぁ-ゖゝゞ]")
+_HAS_KANJI = re.compile(r"[\u4e00-\u9fff々〆ヵヶ]")
 
 
-def _disabled(piece: str, score: float) -> bool:
+def _is_disabled_piece(piece: str, score: float) -> bool:
+    """
+    Unigram 語彙の1要素を推論時の分割対象として無効化すべきか判定する。
+
+    音声の学習データにほとんど現れない長いトークンは、短く分割した方が発音が安定する。
+    通常は4文字以上でスコアが -13.0 以下の語を分割し、ひらがなだけの語は残す。
+    ASCII 以外の文字を含む6文字以上の語では、分割の閾値を -11.5 に引き上げる。
+    このうち漢字を含み、ひらがなを含まない語はスコアにかかわらず分割する。
+
+    Args:
+        piece (str): 語彙の表記文字列 (先頭 `▁` を含む場合がある)
+        score (float): Unigram の対数確率スコア
+
+    Returns:
+        bool: スコアを `-1e9` に落として再分割させる場合は True
+    """
+
     text = piece.replace("▁", "")
-    return (
-        score <= SCORE_THRESHOLD
-        and len(text) >= MIN_SPLIT_CHARS
-        and text not in KEEP_TOKENS
-        and text not in FORCE_SPLITS
-        and not _HIRAGANA_ONLY.fullmatch(text)
-    )
+    if text in KEEP_TOKENS or text in FORCE_SPLITS:
+        return False
+    if text in FORCE_DISABLE_TOKENS:
+        return True
+    if _HIRAGANA_ONLY.fullmatch(text) is not None:
+        return False
+    if len(text) >= LONG_TOKEN_MIN_CHARS and not text.isascii():
+        # ひらがなを含まない6文字以上の漢字複合語はニュース・法人系の低出現語が大半のため常に分割する
+        if _HAS_KANJI.search(text) is not None and _HAS_HIRAGANA.search(text) is None:
+            return True
+        if score <= LONG_TOKEN_SCORE_THRESHOLD:
+            return True
+    return score <= SCORE_THRESHOLD and len(text) >= MIN_SPLIT_CHARS
 
 
 class RareTokenSplitter:
@@ -182,8 +226,10 @@ class RareTokenSplitter:
         model = data.get("model", {})
         if model.get("type") != "Unigram" or not model.get("vocab"):
             raise ValueError("Rare token splitting requires a Unigram tokenizer.")
+
+        # Lower scores only in the copy used to split rare tokens at inference.
         for item in model["vocab"]:
-            if _disabled(item[0], float(item[1])):
+            if _is_disabled_piece(item[0], float(item[1])) is True:
                 item[1] = -1e9
         # Private copies: the caller's tokenizer keeps its own padding and truncation state.
         self.plain = Tokenizer.from_str(serialized)
