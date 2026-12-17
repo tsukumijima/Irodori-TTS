@@ -7,7 +7,7 @@ import pytest
 import soundfile as sf
 import torch
 
-from irodori_tts.inference_runtime import load_audio, save_wav
+from irodori_tts.audio_io import load_audio, save_wav
 
 
 def test_load_audio_preserves_channel_first_float32_contract(tmp_path: Path) -> None:

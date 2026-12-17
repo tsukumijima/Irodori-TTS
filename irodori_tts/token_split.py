@@ -1,52 +1,40 @@
-"""Avoid rare multi-character tokens of the v4 Small text tokenizer at inference.
-
-Ported from Aratako/Irodori-TTS (commit 82c9980):
-https://github.com/Aratako/Irodori-TTS/commit/82c9980
-
-Copyright (c) 2025-2026 Aratako and Irodori-TTS contributors (Rose3a).
-Licensed under the MIT License:
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+"""Opt-in: avoid rare multi-character tokens of the text tokenizer at inference.
 
 The modernbert-ja Unigram vocabulary keeps many long phrases as a single token
 (e.g. "浦和レッズ", "ゼルダの伝説"). Such tokens are rare in the TTS training
-data, so the model often misreads or skips them. At inference we encode with a
-copy of the tokenizer in which those tokens are effectively disabled
-(score -1e9); Unigram then falls back to shorter, well-trained pieces
-("浦和|レッ|ズ"). The input text itself is never rewritten.
+data, so the model can misread or skip them. With ``RuntimeKey.split_rare_tokens`` the
+reading text is encoded with a copy of the tokenizer in which those tokens are
+effectively disabled (score -1e9); Unigram then falls back to shorter, well-trained
+pieces ("浦和|レッ|ズ"). The input text itself is never rewritten.
 
 Rule (threshold measured on the modernbert-ja-310m score scale, so it is only
-applied to models that use that tokenizer):
+available for models that use that tokenizer):
 - disable tokens with >= 4 characters and log-prob score <= -13,
-- disable non-ASCII, non-hiragana tokens with >= 6 characters when score <= -11.5,
-  and always disable >= 6-char kanji-containing tokens with no hiragana,
-- disable tokens listed in FORCE_DISABLE_TOKENS so Unigram re-segments across
-  their boundary into shorter, well-trained pieces (e.g. "新型コロナウイル"
-  inside "新型コロナウイルス" -> "新型コロナ|ウイルス"),
 - except hiragana-only tokens (splitting them does not change the reading but
   breaks prosody) and KEEP_TOKENS,
 - FORCE_SPLITS lists frequent tokens above the threshold that are still misread,
   with the split that was confirmed to be read correctly.
+
+Annotation tags are not reading text and keep their ordinary tokens: scoped tags
+(``<whisper>``) stay single tokens, and a ``[...]`` description is tokenized as in
+training, including a token that joins a bracket with a neighboring character.
+
+The threshold and both word lists were tuned by listening tests on v4.1 Small
+(sentences with hard words went from 41% to 75% read correctly; on ordinary sentences
+tokens +8%, audio length +3%, no new misreadings). They have not been evaluated on v5
+yet, which is why the option is off by default.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from typing import Any
 
+from .text_normalization import ANNOTATION_TAG_PATTERN
 
 SPLIT_TOKENIZER_REPO = "sbintuitions/modernbert-ja-310m"
 SCORE_THRESHOLD = -13.0
 MIN_SPLIT_CHARS = 4
-LONG_TOKEN_MIN_CHARS = 6
-LONG_TOKEN_SCORE_THRESHOLD = -11.5
 
 # Below the threshold, but misread once split (or the split breaks prosody).
 KEEP_TOKENS = frozenset(
@@ -91,25 +79,11 @@ KEEP_TOKENS = frozenset(
         "産婦人科",
         "行方不明",
         "直射日光",
-        "四日市",
-    }
-)
-
-# Above the threshold, but cut across a word boundary so disabling them lets Unigram
-# recover clean frequent sub-words (e.g. "新型コロナ|ウイルス" instead of "新型コロナウイル|ス").
-# "市南区" splits municipality-ward boundaries like "横浜市南区" into "横浜|市南区", so disabling it
-# restores "横浜市|南区".
-FORCE_DISABLE_TOKENS = frozenset(
-    {
-        "新型コロナウイル",
-        "コミュニケーショ",
-        "市南区",
     }
 )
 
 # Above the threshold, but misread as one token; split exactly like this.
-FORCE_SPLITS: dict[str, tuple[str, ...]] = {
-    "コロナウイルス": ("コロナ", "ウイルス"),
+FORCE_SPLITS = {
     "セブンイレブン": ("セブン", "イレブン"),
     "楽天市場": ("楽天", "市場"),
     "外壁塗装": ("外壁", "塗装"),
@@ -183,197 +157,83 @@ FORCE_SPLITS: dict[str, tuple[str, ...]] = {
 }
 
 _HIRAGANA_ONLY = re.compile(r"[ぁ-ゖゝゞー]+")
-_HAS_HIRAGANA = re.compile(r"[ぁ-ゖゝゞ]")
-_HAS_KANJI = re.compile(r"[\u4e00-\u9fff々〆ヵヶ]")
 
 
-def _is_disabled_piece(piece: str, score: float) -> bool:
-    """
-    Unigram 語彙の1要素を推論時の分割対象として無効化すべきか判定する。
-
-    4文字以上の低頻度語彙 (`score <= -13.0`) に加え、Web コーパス由来の長大トークンが
-    音声学習データの分布から外れて発音崩れを起こすのを防ぐため、非 ASCII・非ひらがなの
-    6文字以上の語彙は `-11.5` 以下、ひらがなを含まない漢字複合の6文字以上はスコアを問わず無効化する。
-
-    Args:
-        piece (str): 語彙の表記文字列 (先頭 `▁` を含む場合がある)
-        score (float): Unigram の対数確率スコア
-
-    Returns:
-        bool: スコアを `-1e9` に落として再分割させる場合は True
-    """
-
+def _disabled(piece: str, score: float) -> bool:
     text = piece.replace("▁", "")
-    if text in KEEP_TOKENS or text in FORCE_SPLITS:
-        return False
-    if text in FORCE_DISABLE_TOKENS:
-        return True
-    if _HIRAGANA_ONLY.fullmatch(text) is not None:
-        return False
-    if len(text) >= LONG_TOKEN_MIN_CHARS and not text.isascii():
-        # ひらがなを含まない6文字以上の漢字複合語はニュース・法人系の低出現語が大半のため常に分割する
-        if _HAS_KANJI.search(text) is not None and _HAS_HIRAGANA.search(text) is None:
-            return True
-        if score <= LONG_TOKEN_SCORE_THRESHOLD:
-            return True
-    return score <= SCORE_THRESHOLD and len(text) >= MIN_SPLIT_CHARS
+    return (
+        score <= SCORE_THRESHOLD
+        and len(text) >= MIN_SPLIT_CHARS
+        and text not in KEEP_TOKENS
+        and text not in FORCE_SPLITS
+        and not _HIRAGANA_ONLY.fullmatch(text)
+    )
 
 
 class RareTokenSplitter:
-    """
-    Unigram トークナイザの低頻度な長トークンを避けて符号化するラッパー。
+    """Encode text without the rare long tokens of a Unigram `tokenizers.Tokenizer`."""
 
-    推論時に低頻度トークンのスコアを下げた複製トークナイザで再分割し、
-    強制分割テーブルの対象語は確定済みの部分トークン列と文字オフセットへ展開する。
-    """
-
-    def __init__(self, backend_tokenizer: Any) -> None:
-        """
-        既存の `tokenizers.Tokenizer` から低頻度トークンを無効化した複製を構築する。
-
-        Args:
-            backend_tokenizer (Any): Fast Tokenizer の `backend_tokenizer` インスタンス
-
-        Raises:
-            ValueError: 対象トークナイザが Unigram モデルまたは語彙を持たない場合
-        """
-
+    def __init__(self, backend_tokenizer) -> None:
         from tokenizers import Tokenizer
 
-        data = json.loads(backend_tokenizer.to_str())
+        serialized = backend_tokenizer.to_str()
+        data = json.loads(serialized)
         model = data.get("model", {})
         if model.get("type") != "Unigram" or not model.get("vocab"):
             raise ValueError("Rare token splitting requires a Unigram tokenizer.")
-
-        # 学習データで発音を獲得しにくい長トークンだけを推論用コピー側で無効化する
         for item in model["vocab"]:
-            if _is_disabled_piece(item[0], float(item[1])) is True:
+            if _disabled(item[0], float(item[1])):
                 item[1] = -1e9
-
+        # Private copies: the caller's tokenizer keeps its own padding and truncation state.
+        self.plain = Tokenizer.from_str(serialized)
         self.tokenizer = Tokenizer.from_str(json.dumps(data, ensure_ascii=False))
-        self.tokenizer.no_padding()
-        self.tokenizer.no_truncation()
-
-        # 強制分割の対象語について、部分トークン ID 列と各部分トークンの文字長を事前解決する
-        ## 先頭 `▁` 付き語彙は先頭ピースにも `▁` 付き ID を優先解決し、空白情報の欠落と低スコア ID 誤選択を防ぐ
-        unk_id_raw = model.get("unk_id")
-        unk_id: int | None = int(unk_id_raw) if isinstance(unk_id_raw, int) else None
-        self.forced: dict[int, tuple[int, ...]] = {}
-        self.forced_piece_lengths: dict[int, tuple[int, ...]] = {}
+        for tokenizer in (self.plain, self.tokenizer):
+            tokenizer.no_padding()
+            tokenizer.no_truncation()
+        # token id -> ids of its pieces, for FORCE_SPLITS words present in the vocabulary.
+        self.forced: dict[int, list[int]] = {}
         for word, pieces in FORCE_SPLITS.items():
-            for surface_key in (word, f"▁{word}"):
-                word_id_raw = self.tokenizer.token_to_id(surface_key)
-                if word_id_raw is None:
+            word_id = self.tokenizer.token_to_id(word)
+            if word_id is None:
+                continue
+            ids, length = [], 0
+            for piece in pieces:
+                piece_id = self.tokenizer.token_to_id(piece)
+                if piece_id is not None:
+                    ids.append(piece_id)
+                    length += len(piece)
                     continue
-                word_id = int(word_id_raw)
-                if word_id in self.forced:
-                    continue
-                has_leading_space = surface_key.startswith("▁")
-                ids: list[int] = []
-                piece_lengths: list[int] = []
-                total_length = 0
-                valid = True
-                for piece_index, piece in enumerate(pieces):
-                    piece_id = (
-                        self.tokenizer.token_to_id(f"▁{piece}")
-                        if has_leading_space is True and piece_index == 0
-                        else None
-                    )
-                    if piece_id is None:
-                        piece_id = self.tokenizer.token_to_id(piece)
-                    if piece_id is not None:
-                        piece_id_int = int(piece_id)
-                        if unk_id is not None and piece_id_int == unk_id:
-                            valid = False
-                            break
-                        ids.append(piece_id_int)
-                        piece_lengths.append(len(piece))
-                        total_length += len(piece)
-                        continue
-                    encoding = self.tokenizer.encode(piece, add_special_tokens=False)
-                    piece_added = 0
-                    for token_id, (start, end) in zip(encoding.ids, encoding.offsets, strict=True):
-                        token_id_int = int(token_id)
-                        if unk_id is not None and token_id_int == unk_id:
-                            valid = False
-                            break
-                        if start != end:
-                            ids.append(token_id_int)
-                            piece_len = int(end) - int(start)
-                            piece_lengths.append(piece_len)
-                            total_length += piece_len
-                            piece_added += 1
-                    if valid is False or piece_added == 0:
-                        valid = False
-                        break
-                if valid is True and total_length == len(word):
-                    self.forced[word_id] = tuple(ids)
-                    self.forced_piece_lengths[word_id] = tuple(piece_lengths)
+                encoding = self.tokenizer.encode(piece, add_special_tokens=False)
+                for token_id, (start, end) in zip(encoding.ids, encoding.offsets, strict=True):
+                    if start != end:  # skip a bare "▁" the pre-tokenizer may add
+                        ids.append(token_id)
+                        length += end - start
+            if length == len(word):
+                self.forced[word_id] = ids
 
     def encode(self, text: str) -> list[int]:
-        """
-        低頻度長トークンを避けたトークン ID 列を返す。
-
-        Args:
-            text (str): 符号化対象の本文
-
-        Returns:
-            list[int]: BOS を含まないトークン ID 列
-        """
-
+        """Token ids of ``text``; annotation tags keep the ids of the unchanged tokenizer."""
+        plain = self.plain.encode(text, add_special_tokens=False)
+        split = self.tokenizer.encode(text, add_special_tokens=False)
+        in_tag = [False] * (len(text) + 1)
+        for match in ANNOTATION_TAG_PATTERN.finditer(text):
+            in_tag[match.start() : match.end()] = [True] * (match.end() - match.start())
+        # Both encodings cover the same characters. Where a token ends in both, the text
+        # before it is covered by whole tokens in both, so either side can supply them.
+        shared_ends = sorted({end for _, end in plain.offsets} & {end for _, end in split.offsets})
         ids: list[int] = []
-        for token_id in self.tokenizer.encode(text, add_special_tokens=False).ids:
-            ids.extend(self.forced.get(int(token_id), (int(token_id),)))
+        plain_index = split_index = 0
+        for boundary in shared_ends:
+            plain_start, split_start = plain_index, split_index
+            while plain_index < len(plain.ids) and plain.offsets[plain_index][1] <= boundary:
+                plain_index += 1
+            while split_index < len(split.ids) and split.offsets[split_index][1] <= boundary:
+                split_index += 1
+            if any(any(in_tag[start:end]) for start, end in plain.offsets[plain_start:plain_index]):
+                ids.extend(plain.ids[plain_start:plain_index])
+            else:
+                for token_id in split.ids[split_start:split_index]:
+                    ids.extend(self.forced.get(token_id, (token_id,)))
+        if plain_index != len(plain.ids) or split_index != len(split.ids):
+            raise RuntimeError("Tokenizer offsets do not cover the text")
         return ids
-
-    def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
-        """
-        低頻度長トークンを避けたトークン ID 列と、入力文字列上の文字オフセット列を返す。
-
-        強制分割テーブルで展開したトークンも各部分トークンの文字長に従って
-        半開区間 `(start, end)` を割り当て、読みスパンの境界スナップと整合させる。
-
-        Args:
-            text (str): 符号化対象の本文
-
-        Returns:
-            tuple[list[int], list[tuple[int, int]]]: `(token_ids, char_offsets)` のタプル
-        """
-
-        encoding = self.tokenizer.encode(text, add_special_tokens=False)
-        ids: list[int] = []
-        offsets: list[tuple[int, int]] = []
-        for raw_id, (raw_start, raw_end) in zip(encoding.ids, encoding.offsets, strict=True):
-            token_id = int(raw_id)
-            start = int(raw_start)
-            end = int(raw_end)
-            forced_ids = self.forced.get(token_id)
-            if forced_ids is None:
-                ids.append(token_id)
-                offsets.append((start, end))
-                continue
-
-            piece_lengths = self.forced_piece_lengths[token_id]
-            expected_length = sum(piece_lengths)
-            actual_span_length = max(0, end - start)
-            # 正規化で1文字が複数文字トークンへ展開された場合などは、空オフセットを避けるため元の区間を共有する
-            if actual_span_length < expected_length:
-                for piece_id in forced_ids:
-                    ids.append(piece_id)
-                    offsets.append((start, end))
-                continue
-            # 先頭に空白 (`▁`) を含む語彙では先頭の余白長を最初の部分トークンへ寄せ、後半オフセットのずれを防ぐ
-            leading_extra = actual_span_length - expected_length
-            cursor = start
-            for piece_index, (piece_id, piece_len) in enumerate(
-                zip(forced_ids, piece_lengths, strict=True)
-            ):
-                if piece_index == len(forced_ids) - 1:
-                    piece_end = end
-                else:
-                    step = piece_len + (leading_extra if piece_index == 0 else 0)
-                    piece_end = min(end, cursor + step)
-                ids.append(piece_id)
-                offsets.append((cursor, piece_end))
-                cursor = piece_end
-        return ids, offsets

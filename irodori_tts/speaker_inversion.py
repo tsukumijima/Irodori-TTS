@@ -1,3 +1,7 @@
+"""Speaker Inversion: a learned sequence of speaker tokens that stands in for the
+encoded reference audio, trained with the rest of the model frozen and stored as a
+``.speaker.safetensors`` file."""
+
 from __future__ import annotations
 
 import hashlib
@@ -63,17 +67,17 @@ def speaker_token_limit(
     *,
     ref_max_seconds: float,
     frames_per_second: float,
-    latent_patch_size: int,
     speaker_patch_size: int,
+    complete_patches_only: bool,
 ) -> int | None:
     """
     話者条件として受け付けられる最大トークン数を返す。
 
     Args:
         ref_max_seconds (float): 参照音声の上限秒数 (0 以下は上限なし)
-        frames_per_second (float): パッチ化前の潜在表現の 1 秒あたりのフレーム数
-        latent_patch_size (int): 潜在表現のパッチサイズ
+        frames_per_second (float): 潜在表現の 1 秒あたりのフレーム数
         speaker_patch_size (int): Speaker Encoder のパッチサイズ
+        complete_patches_only (bool): パッチに満たない末尾を使わないモデル (v4.1) なら True、末尾も1パッチとして使うモデル (v5) なら False
 
     Returns:
         int | None: 参照音声の最大パッチ数に、先頭へ追加される平均トークン 1 個を足した数 (上限なしなら None)
@@ -81,10 +85,13 @@ def speaker_token_limit(
 
     if ref_max_seconds <= 0:
         return None
-    # 参照音声の処理と同じく、フレーム数を切り上げてから2段のパッチ化でそれぞれ端数を捨てる
+    # 参照音声の処理と同じくフレーム数を切り上げ、モデルのパッチ化と同じ規則でパッチ数を数える
     latent_frames = math.ceil(ref_max_seconds * frames_per_second)
-    latent_patches = latent_frames // int(latent_patch_size)
-    return latent_patches // int(speaker_patch_size) + 1
+    if complete_patches_only:
+        latent_patches = latent_frames // int(speaker_patch_size)
+    else:
+        latent_patches = math.ceil(latent_frames / int(speaker_patch_size))
+    return latent_patches + 1
 
 
 def is_speaker_inversion_safetensors_path(path: str | Path) -> bool:
@@ -334,6 +341,8 @@ def speaker_inversion_batch_tensors(
 
 
 def speaker_inversion_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """The learned embedding of a model with Speaker Inversion enabled, as the FP32 CPU
+    tensor dictionary that is saved."""
     module = getattr(model, "speaker_inversion", None)
     if not isinstance(module, SpeakerInversionEmbedding):
         raise ValueError("Model does not have an enabled SpeakerInversionEmbedding module.")
@@ -348,6 +357,8 @@ def save_speaker_inversion_checkpoint(
     *,
     model: nn.Module,
 ) -> None:
+    """Save the learned embedding of ``model``; a Speaker Inversion checkpoint holds
+    nothing else."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     state = speaker_inversion_state_dict(model)

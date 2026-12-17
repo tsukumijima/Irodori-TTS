@@ -5,7 +5,7 @@ description = "Irodori-TTS training and inference codebase"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "dacvae",
     "huggingface-hub>=0.34.0,<2.0",
@@ -29,10 +29,10 @@ dependencies = [
 [dependency-groups]
 dev = [
     "datasets>=3.0.0",
-    "gradio>=5.10.0",
+    "gradio>=6.0.0",
     "llvmlite>=0.40.0",
     "numba>=0.57.0",
-    "peft>=0.18.0",
+    "peft>=0.20.0",
     "pyright>=1.1.407",
     "pytest>=9.1.1",
     "ruff>=0.14.8,<0.15.0",
@@ -99,8 +99,8 @@ explicit = true
 line-length = 100
 # インデントの幅を4スペースに設定
 indent-width = 4
-# Python 3.11 を利用する
-target-version = "py311"
+# Python 3.12 以上を利用する
+target-version = "py312"
 
 [tool.ruff.lint]
 # flake8, pycodestyle, pyupgrade, isort, Ruff 固有のルールを使う
@@ -127,9 +127,14 @@ quote-style = "double"
 # インデントにはスペースを使う
 indent-style = "space"
 
+[tool.pytest.ini_options]
+# テストからリポジトリ直下のスクリプトと tests.support を import できるようにする
+testpaths = ["tests"]
+pythonpath = ["."]
+
 [tool.pyright]
 # Python バージョンを指定
-pythonVersion = "3.11"
+pythonVersion = "3.12"
 # プロジェクトの仮想環境を参照する
 venvPath = "."
 venv = ".venv"
@@ -141,7 +146,6 @@ include = [
     "tests/",
     "convert_checkpoint_to_safetensors.py",
     "gradio_app.py",
-    "gradio_app_voicedesign.py",
     "infer.py",
     "prepare_manifest.py",
     "prepare_speaker_inversion_base.py",

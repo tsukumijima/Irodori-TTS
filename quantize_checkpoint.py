@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+"""Quantize the weights of an exported checkpoint with torchao and write them as a new
+exported checkpoint, which inference loads like any other. The checkpoint and its bundled
+tokenizer are written to a temporary directory first and published together (see
+:class:`irodori_tts.checkpoint_export.CheckpointPublisher`)."""
+
 from __future__ import annotations
 
 import argparse
@@ -6,13 +11,14 @@ import tempfile
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 from safetensors.torch import save_file
 
-from irodori_tts import load_checkpoint_for_inference
+from irodori_tts.checkpoint import (
+    build_model,
+    load_exported_checkpoint,
+    read_safetensors_metadata,
+)
 from irodori_tts.checkpoint_export import CheckpointPublisher
-from irodori_tts.config import ModelConfig, merge_dataclass_overrides
-from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.quantization import (
     DEFAULT_INT4_GROUP_SIZE,
     INT4_CUDA_PACKING_FORMAT,
@@ -20,6 +26,7 @@ from irodori_tts.quantization import (
     INT4_XPU_PACKING_FORMAT,
     QUANTIZATION_CLI_CHOICES,
     QUANTIZATION_PROFILES,
+    QUANTIZATION_TYPE_INT4_WEIGHT_ONLY,
     flatten_quantized_state_dict,
     normalize_quantization_type,
     parse_quantization_metadata,
@@ -45,25 +52,18 @@ def _resolve_device(raw: str) -> torch.device:
         except AttributeError:
             pass
         return torch.device("cpu")
-    normalized_type = normalized.split(":", maxsplit=1)[0]
-    if normalized_type not in {"cpu", "cuda", "xpu"}:
-        raise ValueError("Quantization device must be one of: auto, cpu, cuda, xpu.")
     device = torch.device(normalized)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but torch.cuda.is_available() is False.")
-    if device.type == "xpu":
-        try:
-            is_xpu_available = torch.xpu.is_available()
-        except AttributeError as ex:
-            raise ValueError("XPU was requested but torch.xpu is unavailable.") from ex
-        if not is_xpu_available:
-            raise ValueError("XPU was requested but torch.xpu.is_available() is False.")
+    if device.type not in {"cpu", "cuda", "xpu"}:
+        raise ValueError("Quantization device must be one of: auto, cpu, cuda, xpu.")
     return device
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Convert an Irodori inference safetensors checkpoint with torchao."
+        description="Convert an Irodori inference safetensors checkpoint with torchao.",
+        allow_abbrev=False,
     )
     parser.add_argument("input_checkpoint", help="Source Irodori .safetensors checkpoint.")
     parser.add_argument(
@@ -105,6 +105,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    # 対象デバイスで使えない量子化方式は、モデルを読み込む前に拒否する
     device = _resolve_device(args.device)
     quantization_type = normalize_quantization_type(args.quantization)
     validate_quantization_device(quantization_type, target_device=device)
@@ -129,28 +130,15 @@ def main() -> None:
     if output_path.exists() and not bool(args.force):
         raise FileExistsError(f"Output already exists: {output_path} (use --force to overwrite)")
 
-    with safe_open(str(input_path), framework="pt", device="cpu") as handle:
-        source_metadata = handle.metadata() or {}
+    source_metadata = read_safetensors_metadata(input_path)
     if parse_quantization_metadata(source_metadata) is not None:
         raise ValueError(f"Input checkpoint is already quantized: {input_path}")
 
-    model_state, model_cfg_dict, _, text_encoder_config = load_checkpoint_for_inference(input_path)
-    model_cfg = merge_dataclass_overrides(
-        ModelConfig(),
-        model_cfg_dict,
-        section="checkpoint model_config",
-    )
-    model = TextToLatentRFDiT(
-        model_cfg,
-        pretrained_backbone_config=text_encoder_config,
-        load_pretrained_backbone_weights=not model_cfg.use_pretrained_text_encoder,
-    )
-    model.load_state_dict(model_state, assign=True)
-    del model_state
+    model = build_model(load_exported_checkpoint(input_path))
 
     compute_dtype = torch.bfloat16
     model = model.eval().to(device=device, dtype=compute_dtype)
-    quantized_modules = quantize_model(
+    selected_modules = quantize_model(
         model,
         quantization_type=quantization_type,
         profile=args.profile,
@@ -159,40 +147,30 @@ def main() -> None:
     )
     model = model.to(device="cpu")
 
-    if quantization_type == "int4_weight_only":
-        flattened_state, metadata = flatten_quantized_state_dict(
-            model.state_dict(),
-            base_metadata=source_metadata,
-            quantization_type=quantization_type,
-            profile=args.profile,
-            compute_dtype=compute_dtype,
-            quantized_modules=len(quantized_modules),
-            int4_group_size=args.int4_group_size,
-            int4_packing_format=(
-                INT4_XPU_PACKING_FORMAT if device.type == "xpu" else INT4_CUDA_PACKING_FORMAT
-            ),
-        )
-    else:
-        flattened_state, metadata = flatten_quantized_state_dict(
-            model.state_dict(),
-            base_metadata=source_metadata,
-            quantization_type=quantization_type,
-            profile=args.profile,
-            compute_dtype=compute_dtype,
-            quantized_modules=len(quantized_modules),
-            int4_group_size=args.int4_group_size,
-        )
+    flattened_state, metadata = flatten_quantized_state_dict(
+        model.state_dict(),
+        base_metadata=source_metadata,
+        quantization_type=quantization_type,
+        profile=args.profile,
+        compute_dtype=compute_dtype,
+        quantized_modules=len(selected_modules),
+        int4_group_size=args.int4_group_size,
+        # INT4 の重みは量子化したデバイスの形式で詰めるため、読み込み側へ形式を記録する
+        int4_packing_format=(
+            (INT4_XPU_PACKING_FORMAT if device.type == "xpu" else INT4_CUDA_PACKING_FORMAT)
+            if quantization_type == QUANTIZATION_TYPE_INT4_WEIGHT_ONLY
+            else None
+        ),
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    # モデルと tokenizer を一時領域で準備し、両方の成功後に公開する
+    # モデルとトークナイザーを一時領域で準備し、両方の成功後に公開する
     with tempfile.TemporaryDirectory(
-        prefix=f".{output_path.stem}.quantize-",
-        dir=output_path.parent,
+        prefix=f".{output_path.stem}.quantize-", dir=output_path.parent
     ) as temporary_dir_name:
         temporary_dir = Path(temporary_dir_name)
         temporary_output_path = temporary_dir / output_path.name
         temporary_tokenizer_dir = CheckpointPublisher.copy_bundled_tokenizer(
-            input_path,
-            temporary_dir / "tokenizer",
+            input_path, temporary_dir / "tokenizer"
         )
         save_file(flattened_state, str(temporary_output_path), metadata=metadata)
         tokenizer_dir = CheckpointPublisher.publish(
@@ -212,7 +190,7 @@ def main() -> None:
     if args.quantization == "int4-weight-only":
         print(f"INT4 group size: {args.int4_group_size}")
     print(f"Profile: {args.profile}")
-    print(f"Quantized Linear modules: {len(quantized_modules):,}")
+    print(f"Quantized Linear modules: {len(selected_modules):,}")
     print(f"Stored tensor bytes: {tensor_bytes / (1024**3):.2f} GiB")
     if tokenizer_dir is not None:
         print(f"Tokenizer: {tokenizer_dir}")

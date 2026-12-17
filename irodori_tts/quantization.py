@@ -1,3 +1,6 @@
+"""Weight quantization of an exported model with torchao, and the safetensors layout of a
+quantized checkpoint (flattened torchao tensors plus a description in the header)."""
+
 from __future__ import annotations
 
 import importlib.metadata
@@ -16,28 +19,27 @@ QUANTIZATION_TYPE_INT8_WEIGHT_ONLY = "int8_weight_only"
 QUANTIZATION_TYPE_INT8_DYNAMIC = "int8_dynamic_activation_int8_weight"
 QUANTIZATION_TYPE_INT4_WEIGHT_ONLY = "int4_weight_only"
 QUANTIZATION_TYPE_FLOAT8_WEIGHT_ONLY = "float8_weight_only"
+QUANTIZATION_TYPE_FLOAT8_DYNAMIC = "float8_dynamic_activation_float8_weight"
 INT4_GROUP_SIZES = (32, 64, 128, 256)
 DEFAULT_INT4_GROUP_SIZE = 128
 INT4_CUDA_PACKING_FORMAT = "tile_packed_to_4d"
 INT4_XPU_PACKING_FORMAT = "plain_int32"
+FLOAT8_DYNAMIC_ACTIVATION_VALUE_LB = 1e-12
 QUANTIZATION_TYPES = (
     QUANTIZATION_TYPE_INT8_WEIGHT_ONLY,
     QUANTIZATION_TYPE_INT8_DYNAMIC,
     QUANTIZATION_TYPE_INT4_WEIGHT_ONLY,
     QUANTIZATION_TYPE_FLOAT8_WEIGHT_ONLY,
+    QUANTIZATION_TYPE_FLOAT8_DYNAMIC,
 )
 QUANTIZATION_CLI_CHOICES = (
     "int8-weight-only",
     "int8-dynamic",
     "int4-weight-only",
     "float8-weight-only",
+    "float8-dynamic",
 )
-_CLI_TO_QUANTIZATION_TYPE = {
-    "int8-weight-only": QUANTIZATION_TYPE_INT8_WEIGHT_ONLY,
-    "int8-dynamic": QUANTIZATION_TYPE_INT8_DYNAMIC,
-    "int4-weight-only": QUANTIZATION_TYPE_INT4_WEIGHT_ONLY,
-    "float8-weight-only": QUANTIZATION_TYPE_FLOAT8_WEIGHT_ONLY,
-}
+_CLI_TO_QUANTIZATION_TYPE = dict(zip(QUANTIZATION_CLI_CHOICES, QUANTIZATION_TYPES, strict=True))
 _QUANTIZATION_TYPE_TO_CLI = {value: key for key, value in _CLI_TO_QUANTIZATION_TYPE.items()}
 _TORCHAO_INSTALL_GUIDANCE = (
     "Install the repository development dependencies with `uv sync --group dev`."
@@ -104,6 +106,7 @@ def _build_torchao_config(
 ) -> tuple[Any, Any]:
     try:
         from torchao.quantization import (
+            Float8DynamicActivationFloat8WeightConfig,
             Float8WeightOnlyConfig,
             Int4WeightOnlyConfig,
             Int8DynamicActivationInt8WeightConfig,
@@ -136,6 +139,11 @@ def _build_torchao_config(
         QUANTIZATION_TYPE_INT8_DYNAMIC: Int8DynamicActivationInt8WeightConfig,
         QUANTIZATION_TYPE_FLOAT8_WEIGHT_ONLY: Float8WeightOnlyConfig,
     }
+    if normalized == QUANTIZATION_TYPE_FLOAT8_DYNAMIC:
+        return quantize_, Float8DynamicActivationFloat8WeightConfig(
+            activation_value_lb=FLOAT8_DYNAMIC_ACTIVATION_VALUE_LB,
+            version=2,
+        )
     return quantize_, config_classes[normalized](version=2)
 
 
@@ -167,6 +175,8 @@ def validate_quantization_device(
 
 
 def parse_quantization_metadata(metadata: Mapping[str, str]) -> dict[str, Any] | None:
+    """The quantization description in a safetensors header, validated, or None for a
+    checkpoint that is not quantized."""
     raw = metadata.get(QUANTIZATION_METADATA_KEY)
     if raw is None:
         return None
@@ -189,23 +199,32 @@ def parse_quantization_metadata(metadata: Mapping[str, str]) -> dict[str, Any] |
 
 
 def is_torchao_quantized_state_dict(state_dict: Mapping[str, torch.Tensor]) -> bool:
+    """Whether any tensor of the state dict is a torchao quantized tensor."""
     return any(type(tensor).__module__.startswith("torchao.") for tensor in state_dict.values())
+
+
+# Transformer stacks whose attention and MLP weights the `core` profile quantizes: the text
+# and caption backbones, the reference (speaker) and prefix latent encoders and the
+# diffusion blocks. tests/test_quantization.py pins the selected modules.
+_CORE_BACKBONE_PREFIXES = (
+    "pretrained_text_backbone.backbone.layers.",
+    "pretrained_caption_backbone.backbone.layers.",
+)
+_CORE_TRANSFORMER_PREFIXES = (
+    "speaker_encoder.blocks.",
+    "prefix_encoder.blocks.",
+    "blocks.",
+)
 
 
 def _core_quantization_filter(module: torch.nn.Module, fqn: str) -> bool:
     if not isinstance(module, torch.nn.Linear):
         return False
-    if fqn.startswith("pretrained_text_backbone.backbone.layers."):
+    if fqn.startswith(_CORE_BACKBONE_PREFIXES):
         return True
-    transformer_prefixes = (
-        "text_encoder.blocks.",
-        "caption_encoder.blocks.",
-        "speaker_encoder.blocks.",
-        "blocks.",
-    )
-    if not fqn.startswith(transformer_prefixes):
+    if not fqn.startswith(_CORE_TRANSFORMER_PREFIXES):
         return False
-    return ".attention." in fqn or ".attn." in fqn or ".mlp." in fqn
+    return ".attention." in fqn or ".mlp." in fqn
 
 
 def _all_linear_filter(module: torch.nn.Module, _fqn: str) -> bool:
@@ -226,7 +245,7 @@ def quantize_model(
     Args:
         model (torch.nn.Module): 量子化対象のモデル
         quantization_type (str): 適用する量子化方式
-        profile (str): 対象層を選ぶプロファイル
+        profile (str): 対象層を選ぶプロファイル。`core` はテキストとキャプションのバックボーン・参照音声と前置音声のエンコーダー・拡散ブロックの attention と MLP を選び、プロジェクター・AdaLN・時刻埋め込み・Duration Predictor の精度を保つ。`all-linear` はすべての線形層を選ぶ
         int4_group_size (int): INT4 のグループサイズ
         target_device (torch.device | None): 量子化先デバイス。省略時はモデルから取得
 
@@ -321,7 +340,7 @@ def flatten_quantized_state_dict(
     normalized_type = normalize_quantization_type(quantization_type)
     flatten_tensor_state_dict, _ = _require_torchao_safetensors()
     flattened, torchao_metadata = flatten_tensor_state_dict(dict(state_dict))
-    payload = {
+    payload: dict[str, str | int | float] = {
         "format_version": QUANTIZATION_FORMAT_VERSION,
         "backend": QUANTIZATION_BACKEND,
         "backend_version": importlib.metadata.version("torchao"),
@@ -346,6 +365,8 @@ def flatten_quantized_state_dict(
             )
         payload["group_size"] = int4_group_size
         payload["packing_format"] = int4_packing_format
+    elif normalized_type == QUANTIZATION_TYPE_FLOAT8_DYNAMIC:
+        payload["activation_value_lb"] = FLOAT8_DYNAMIC_ACTIVATION_VALUE_LB
     metadata = dict(base_metadata)
     metadata.update(torchao_metadata)
     metadata[QUANTIZATION_METADATA_KEY] = json.dumps(

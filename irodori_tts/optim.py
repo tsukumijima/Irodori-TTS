@@ -1,8 +1,12 @@
+"""Optimizers and learning-rate schedules of training: AdamW (or RAdam), or Muon for the
+matrix parameters with AdamW for the rest, each with a separate learning rate for the
+pretrained text backbones."""
+
 from __future__ import annotations
 
 import math
 import warnings
-from typing import Any, NamedTuple, cast
+from typing import Any
 
 import torch
 
@@ -22,8 +26,6 @@ class MuonWithAuxAdamW:
         self.param_groups = list(muon_opt.param_groups)
         if aux_opt is not None:
             self.param_groups.extend(aux_opt.param_groups)
-        self.main_group_index = 0
-        self.pretrained_text_encoder_group_index: int | None = None
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         self.muon_opt.zero_grad(set_to_none=set_to_none)
@@ -82,6 +84,7 @@ class ScalarLRScheduler:
             if len(loaded_base_lrs) == len(self.optimizer.param_groups):
                 self.base_lrs = loaded_base_lrs
             else:
+                # パラメータ群の数が変わった再開では、保存時の学習率を黙って捨てたことを知らせる
                 warnings.warn(
                     "Scheduler base_lrs were not restored because the optimizer group count "
                     f"changed: checkpoint={len(loaded_base_lrs)}, "
@@ -93,55 +96,42 @@ class ScalarLRScheduler:
 
 
 def _use_weight_decay(name: str, p: torch.nn.Parameter) -> bool:
-    """
-    Approximate Echo/JAX no-decay mask semantics for PyTorch modules.
-
-    Flax side no-decay keys include:
-      bias, scale, weight, gate, shift, freqs, phases, out_proj,
-      adaln_rank_shift, adaln_rank_scale, adaln_rank_gate.
-
-    In PyTorch:
-    - keep all `.bias` no-decay,
-    - map Flax `weight` mostly to normalization weights (`*norm*.weight`),
-    - apply token-based exclusions for AdaLN / out-proj / freq-phase terms.
-    """
+    """No weight decay for biases, normalization weights, AdaLN shift/scale/gate and
+    output projections."""
     lname = name.lower()
 
     if lname.endswith(".bias"):
         return False
 
-    # Flax `weight` token mostly corresponds to norm weights in this model family.
     if lname.endswith(".weight") and "norm" in lname:
         return False
 
-    # Echo Flax wd_mask matches exact keys. In this PyTorch model the closest
-    # equivalent is to restrict shift/scale/gate exclusions to AdaLN modules.
     if (".attention_adaln." in lname or ".mlp_adaln." in lname) and any(
-        token in lname for token in ("shift", "scale", "gate", "adaln_rank_")
+        token in lname for token in ("shift", "scale", "gate")
     ):
         return False
 
     if "out_proj" in lname:
         return False
 
-    if "freqs" in lname or "phases" in lname:
-        return False
-
     return True
 
 
 def _is_pretrained_text_backbone_parameter(name: str) -> bool:
-    return name.startswith("pretrained_text_backbone.") or (".pretrained_text_backbone." in name)
+    return any(
+        name.startswith(prefix + ".") or ("." + prefix + "." in name)
+        for prefix in ("pretrained_text_backbone", "pretrained_caption_backbone")
+    )
 
 
-class _AdamWParameterPartitions(NamedTuple):
-    decay: list[torch.nn.Parameter]
-    no_decay: list[torch.nn.Parameter]
-    pretrained_decay: list[torch.nn.Parameter]
-    pretrained_no_decay: list[torch.nn.Parameter]
-
-
-def _partition_adamw_params(model: torch.nn.Module) -> _AdamWParameterPartitions:
+def _partition_adamw_params(
+    model: torch.nn.Module,
+) -> tuple[
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+]:
     decay: list[torch.nn.Parameter] = []
     no_decay: list[torch.nn.Parameter] = []
     pretrained_decay: list[torch.nn.Parameter] = []
@@ -159,24 +149,23 @@ def _partition_adamw_params(model: torch.nn.Module) -> _AdamWParameterPartitions
             decay.append(p)
         else:
             no_decay.append(p)
-    return _AdamWParameterPartitions(
-        decay=decay,
-        no_decay=no_decay,
-        pretrained_decay=pretrained_decay,
-        pretrained_no_decay=pretrained_no_decay,
-    )
+    return decay, no_decay, pretrained_decay, pretrained_no_decay
 
 
-class _MuonParameterPartitions(NamedTuple):
-    muon_decay: list[torch.nn.Parameter]
-    muon_no_decay: list[torch.nn.Parameter]
-    auxiliary_decay: list[torch.nn.Parameter]
-    auxiliary_no_decay: list[torch.nn.Parameter]
-    pretrained_decay: list[torch.nn.Parameter]
-    pretrained_no_decay: list[torch.nn.Parameter]
-
-
-def _partition_muon_params(model: torch.nn.Module) -> _MuonParameterPartitions:
+def _partition_muon_params(
+    model: torch.nn.Module,
+    *,
+    pretrained_optimizer: str,
+) -> tuple[
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+    list[torch.nn.Parameter],
+]:
     """
     Split parameters into Muon-compatible tensors and aux-Adam tensors,
     each with decay/no-decay partitions.
@@ -185,24 +174,40 @@ def _partition_muon_params(model: torch.nn.Module) -> _MuonParameterPartitions:
     muon_no_decay: list[torch.nn.Parameter] = []
     aux_decay: list[torch.nn.Parameter] = []
     aux_no_decay: list[torch.nn.Parameter] = []
-    pretrained_decay: list[torch.nn.Parameter] = []
-    pretrained_no_decay: list[torch.nn.Parameter] = []
+    pretrained_muon_decay: list[torch.nn.Parameter] = []
+    pretrained_muon_no_decay: list[torch.nn.Parameter] = []
+    pretrained_aux_decay: list[torch.nn.Parameter] = []
+    pretrained_aux_no_decay: list[torch.nn.Parameter] = []
+    embedding_param_ids = {
+        id(parameter)
+        for module in model.modules()
+        if isinstance(module, torch.nn.Embedding)
+        for parameter in module.parameters(recurse=False)
+    }
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         has_decay = _use_weight_decay(name, p)
+        is_pretrained_muon_candidate = (
+            p.ndim == 2
+            and id(p) not in embedding_param_ids
+            and not name.endswith("out_proj.weight")
+        )
         if _is_pretrained_text_backbone_parameter(name):
-            # Fine-tune every pretrained-backbone parameter with AdamW. Muon's
-            # matrix update is intentionally not mixed into the same backbone.
-            if has_decay:
-                pretrained_decay.append(p)
+            if pretrained_optimizer == "muon" and is_pretrained_muon_candidate:
+                if has_decay:
+                    pretrained_muon_decay.append(p)
+                else:
+                    pretrained_muon_no_decay.append(p)
+            elif has_decay:
+                pretrained_aux_decay.append(p)
             else:
-                pretrained_no_decay.append(p)
+                pretrained_aux_no_decay.append(p)
             continue
         # Muon is intended for hidden matrix-like weights.
         # Keep embeddings/output heads/bias-like params on Adam.
         is_muon_candidate = (
-            p.ndim >= 2 and "embedding" not in name and not name.endswith("out_proj.weight")
+            p.ndim == 2 and "embedding" not in name and not name.endswith("out_proj.weight")
         )
         if is_muon_candidate:
             if has_decay:
@@ -214,13 +219,15 @@ def _partition_muon_params(model: torch.nn.Module) -> _MuonParameterPartitions:
                 aux_decay.append(p)
             else:
                 aux_no_decay.append(p)
-    return _MuonParameterPartitions(
-        muon_decay=muon_decay,
-        muon_no_decay=muon_no_decay,
-        auxiliary_decay=aux_decay,
-        auxiliary_no_decay=aux_no_decay,
-        pretrained_decay=pretrained_decay,
-        pretrained_no_decay=pretrained_no_decay,
+    return (
+        muon_decay,
+        muon_no_decay,
+        aux_decay,
+        aux_no_decay,
+        pretrained_muon_decay,
+        pretrained_muon_no_decay,
+        pretrained_aux_decay,
+        pretrained_aux_no_decay,
     )
 
 
@@ -231,9 +238,8 @@ def _append_param_group(
     weight_decay: float,
     learning_rate: float,
     group_name: str,
-) -> int | None:
+) -> None:
     if params:
-        group_index = len(groups)
         groups.append(
             {
                 "params": params,
@@ -242,48 +248,65 @@ def _append_param_group(
                 "group_name": group_name,
             }
         )
-        return group_index
-    return None
 
 
 def build_optimizer(model: torch.nn.Module, cfg: TrainConfig):
+    """Build the optimizer of ``cfg.optimizer`` over the trainable parameters of ``model``.
+
+    Parameters are grouped by weight decay (see ``_use_weight_decay``) and by whether
+    they belong to a pretrained text backbone, which trains at
+    ``pretrained_text_encoder_learning_rate``. The groups and the parameters inside them
+    follow ``named_parameters()`` order; saved optimizer state is matched by position.
+
+    ``radam`` partitions the parameters like ``adamw`` and applies the weight decay the same
+    (decoupled) way; only the update rectification differs.
+    """
     opt_name = cfg.optimizer.lower()
+    pretrained_opt_name = cfg.pretrained_text_encoder_optimizer.lower()
+    if pretrained_opt_name not in {"adamw", "muon"}:
+        raise ValueError(
+            "pretrained_text_encoder_optimizer must be one of ['adamw', 'muon'], "
+            f"got {cfg.pretrained_text_encoder_optimizer!r}"
+        )
+    if pretrained_opt_name == "muon" and opt_name != "muon":
+        raise ValueError("pretrained_text_encoder_optimizer='muon' requires optimizer='muon'.")
     if opt_name in {"adamw", "radam"}:
-        partitions = _partition_adamw_params(model)
+        decay, no_decay, pretrained_decay, pretrained_no_decay = _partition_adamw_params(model)
         param_groups: list[dict[str, Any]] = []
         _append_param_group(
             param_groups,
-            partitions.decay,
+            decay,
             weight_decay=cfg.weight_decay,
             learning_rate=cfg.learning_rate,
             group_name="main_decay",
         )
         _append_param_group(
             param_groups,
-            partitions.no_decay,
+            no_decay,
             weight_decay=0.0,
             learning_rate=cfg.learning_rate,
             group_name="main_no_decay",
         )
-        pretrained_decay_group_index = _append_param_group(
+        _append_param_group(
             param_groups,
-            partitions.pretrained_decay,
+            pretrained_decay,
             weight_decay=cfg.weight_decay,
             learning_rate=cfg.pretrained_text_encoder_learning_rate,
             group_name="pretrained_text_encoder_decay",
         )
-        pretrained_no_decay_group_index = _append_param_group(
+        _append_param_group(
             param_groups,
-            partitions.pretrained_no_decay,
+            pretrained_no_decay,
             weight_decay=0.0,
             learning_rate=cfg.pretrained_text_encoder_learning_rate,
             group_name="pretrained_text_encoder_no_decay",
         )
+        # 学習対象がない構成は、全パラメータへ黙って広げずにエラーにする
         if not param_groups:
             raise ValueError(f"No trainable parameters found for optimizer={opt_name}.")
         if opt_name == "radam":
             # 減衰の対象と適用方法を AdamW に揃え、更新量の補正だけを切り替える
-            optimizer = torch.optim.RAdam(
+            return torch.optim.RAdam(
                 param_groups,
                 lr=cfg.learning_rate,
                 weight_decay=0.0,
@@ -291,22 +314,13 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig):
                 eps=cfg.adam_eps,
                 decoupled_weight_decay=True,
             )
-        else:
-            optimizer = torch.optim.AdamW(
-                param_groups,
-                lr=cfg.learning_rate,
-                weight_decay=0.0,
-                betas=(cfg.adam_beta1, cfg.adam_beta2),
-                eps=cfg.adam_eps,
-            )
-        optimizer_state = cast(Any, optimizer)
-        optimizer_state.main_group_index = 0 if partitions.decay or partitions.no_decay else None
-        optimizer_state.pretrained_text_encoder_group_index = (
-            pretrained_decay_group_index
-            if pretrained_decay_group_index is not None
-            else pretrained_no_decay_group_index
+        return torch.optim.AdamW(
+            param_groups,
+            lr=cfg.learning_rate,
+            weight_decay=0.0,
+            betas=(cfg.adam_beta1, cfg.adam_beta2),
+            eps=cfg.adam_eps,
         )
-        return optimizer
     if opt_name == "muon":
         if not hasattr(torch.optim, "Muon"):
             raise RuntimeError(
@@ -319,21 +333,47 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig):
                 f"got {adjust_lr_fn!r}"
             )
 
-        partitions = _partition_muon_params(model)
+        (
+            muon_decay,
+            muon_no_decay,
+            aux_decay,
+            aux_no_decay,
+            pretrained_muon_decay,
+            pretrained_muon_no_decay,
+            pretrained_aux_decay,
+            pretrained_aux_no_decay,
+        ) = _partition_muon_params(
+            model,
+            pretrained_optimizer=pretrained_opt_name,
+        )
         muon_param_groups: list[dict[str, Any]] = []
         _append_param_group(
             muon_param_groups,
-            partitions.muon_decay,
+            muon_decay,
             weight_decay=cfg.weight_decay,
             learning_rate=cfg.learning_rate,
             group_name="main_muon_decay",
         )
         _append_param_group(
             muon_param_groups,
-            partitions.muon_no_decay,
+            muon_no_decay,
             weight_decay=0.0,
             learning_rate=cfg.learning_rate,
             group_name="main_muon_no_decay",
+        )
+        _append_param_group(
+            muon_param_groups,
+            pretrained_muon_decay,
+            weight_decay=cfg.weight_decay,
+            learning_rate=cfg.pretrained_text_encoder_learning_rate,
+            group_name="pretrained_text_encoder_muon_decay",
+        )
+        _append_param_group(
+            muon_param_groups,
+            pretrained_muon_no_decay,
+            weight_decay=0.0,
+            learning_rate=cfg.pretrained_text_encoder_learning_rate,
+            group_name="pretrained_text_encoder_muon_no_decay",
         )
         if not muon_param_groups:
             raise ValueError("No Muon-compatible parameters found for optimizer=muon.")
@@ -349,28 +389,28 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig):
         aux_param_groups: list[dict[str, Any]] = []
         _append_param_group(
             aux_param_groups,
-            partitions.auxiliary_decay,
+            aux_decay,
             weight_decay=cfg.weight_decay,
             learning_rate=cfg.learning_rate,
             group_name="main_aux_decay",
         )
         _append_param_group(
             aux_param_groups,
-            partitions.auxiliary_no_decay,
+            aux_no_decay,
             weight_decay=0.0,
             learning_rate=cfg.learning_rate,
             group_name="main_aux_no_decay",
         )
-        pretrained_decay_group_index = _append_param_group(
+        _append_param_group(
             aux_param_groups,
-            partitions.pretrained_decay,
+            pretrained_aux_decay,
             weight_decay=cfg.weight_decay,
             learning_rate=cfg.pretrained_text_encoder_learning_rate,
             group_name="pretrained_text_encoder_decay",
         )
-        pretrained_no_decay_group_index = _append_param_group(
+        _append_param_group(
             aux_param_groups,
-            partitions.pretrained_no_decay,
+            pretrained_aux_no_decay,
             weight_decay=0.0,
             learning_rate=cfg.pretrained_text_encoder_learning_rate,
             group_name="pretrained_text_encoder_no_decay",
@@ -383,18 +423,7 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig):
                 betas=(cfg.adam_beta1, cfg.adam_beta2),
                 eps=cfg.adam_eps,
             )
-        optimizer = MuonWithAuxAdamW(muon_opt=muon_opt, aux_opt=aux_opt)
-        pretrained_aux_group_index = (
-            pretrained_decay_group_index
-            if pretrained_decay_group_index is not None
-            else pretrained_no_decay_group_index
-        )
-        optimizer.pretrained_text_encoder_group_index = (
-            len(muon_param_groups) + pretrained_aux_group_index
-            if pretrained_aux_group_index is not None
-            else None
-        )
-        return optimizer
+        return MuonWithAuxAdamW(muon_opt=muon_opt, aux_opt=aux_opt)
 
     raise ValueError(f"Unsupported optimizer: {cfg.optimizer}")
 
@@ -403,6 +432,11 @@ def build_scheduler(
     optimizer,
     cfg: TrainConfig,
 ):
+    """The schedule of ``cfg.lr_scheduler``, or None for a constant learning rate.
+
+    ``cosine``: linear warmup, then cosine decay to ``min_lr_scale`` at ``max_steps``.
+    ``wsd``: warmup, ``stable_steps`` at the full rate, then the same cosine decay.
+    """
     sched_name = cfg.lr_scheduler.lower()
     if sched_name == "none":
         return None
@@ -435,20 +469,19 @@ def build_scheduler(
 
 
 def current_lr(optimizer) -> float:
-    for group in optimizer.param_groups:
-        if str(group.get("group_name", "")).startswith("main_"):
-            return float(group["lr"])
-    for group in optimizer.param_groups:
-        if str(group.get("group_name", "")).startswith("pretrained_text_encoder_"):
-            return float(group["lr"])
+    """Learning rate of the main parameter groups; for an optimizer of the pretrained text
+    backbones alone, theirs (0.0 for an optimizer of neither)."""
+    for prefix in ("main_", "pretrained_text_encoder_"):
+        for group in optimizer.param_groups:
+            if str(group.get("group_name", "")).startswith(prefix):
+                return float(group["lr"])
     return 0.0
 
 
 def current_pretrained_text_encoder_lr(optimizer) -> float | None:
+    """Learning rate of the pretrained text backbones, or None when no trainable
+    parameter belongs to them."""
     for group in optimizer.param_groups:
         if str(group.get("group_name", "")).startswith("pretrained_text_encoder_"):
             return float(group["lr"])
-    group_index = getattr(optimizer, "pretrained_text_encoder_group_index", None)
-    if group_index is None:
-        return None
-    return float(optimizer.param_groups[int(group_index)]["lr"])
+    return None

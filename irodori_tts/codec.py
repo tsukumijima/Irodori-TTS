@@ -1,3 +1,5 @@
+"""The DACVAE audio codec: waveform <-> latent frames, and helpers for stored latents."""
+
 from __future__ import annotations
 
 import sys
@@ -8,40 +10,49 @@ from pathlib import Path
 import torch
 import torchaudio
 from huggingface_hub import hf_hub_download
+from torch.nn.utils.weight_norm import WeightNorm
 
+from .audio_io import load_audio
 from .audiotools_loudness import AudioToolsLoudness
 
 
 _CODEC_DEFAULT = object()
-DACVAE_LATENT_FRAMES_PER_SECOND = 25
+# 再利用する Resample オブジェクトの最大数 (入力のサンプリング周波数・デバイス・dtype の組ごと)
 _RESAMPLER_CACHE_MAX_ENTRIES = 32
 
+# Latent frames per second of audio.
+FRAMES_PER_SECOND = 25
+# Legacy alias retained for public API compatibility with existing callers.
+DACVAE_LATENT_FRAMES_PER_SECOND = FRAMES_PER_SECOND
 
-def patchify_latent(latent: torch.Tensor, patch_size: int) -> torch.Tensor:
+
+def coerce_latent_shape(latent: torch.Tensor, latent_dim: int) -> torch.Tensor:
     """
-    Convert latent from (B, T, D) -> (B, T//patch, D*patch).
-    Extra tail tokens are dropped.
+    Normalize a stored latent to (T, D): T frames of ``latent_dim`` values.
+    Accepts common layouts: (T, D), (D, T), (1, T, D), (1, D, T).
     """
-    if patch_size <= 1:
+    if latent.ndim == 3 and latent.shape[0] == 1:
+        latent = latent[0]
+    if latent.ndim != 2:
+        raise ValueError(f"Unsupported latent shape: {tuple(latent.shape)}")
+
+    if latent.shape[1] == latent_dim:
         return latent
-    bsz, seq_len, dim = latent.shape
-    usable = (seq_len // patch_size) * patch_size
-    latent = latent[:, :usable]
-    latent = latent.reshape(bsz, usable // patch_size, dim * patch_size)
-    return latent
-
-
-def unpatchify_latent(patched: torch.Tensor, patch_size: int, latent_dim: int) -> torch.Tensor:
-    """
-    Convert latent from (B, T_p, D*patch) -> (B, T_p*patch, D).
-    """
-    if patch_size <= 1:
-        return patched
-    return patched.reshape(patched.shape[0], patched.shape[1] * patch_size, latent_dim)
+    if latent.shape[0] == latent_dim:
+        return latent.transpose(0, 1).contiguous()
+    raise ValueError(
+        f"Could not infer latent layout for shape={tuple(latent.shape)} and latent_dim={latent_dim}"
+    )
 
 
 @dataclass
 class DACVAECodec:
+    """A loaded DACVAE model with the settings to encode and decode with it.
+
+    Audio is mono at ``sample_rate`` Hz; a latent has ``latent_dim`` values per frame and
+    one frame per ``model.hop_length`` samples.
+    """
+
     model: torch.nn.Module
     sample_rate: int
     latent_dim: int
@@ -58,6 +69,15 @@ class DACVAECodec:
         init=False,
         repr=False,
     )
+
+    def park_weights(self) -> None:
+        """Keep execution settings intact while returning the idle codec weights to RAM."""
+        self.model.cpu()
+        # Legacy weight_norm also caches a computed tensor outside parameters and buffers.
+        for layer in self.model.modules():
+            for hook in layer._forward_pre_hooks.values():
+                if isinstance(hook, WeightNorm):
+                    setattr(layer, hook.name, getattr(layer, hook.name).detach().cpu())
 
     @classmethod
     def load(
@@ -296,21 +316,7 @@ class DACVAECodec:
         return self.model.decode(z)
 
     def encode_file(self, path: str | Path) -> torch.Tensor:
-        wav, sr = self.load_audio(path)
+        """Encode an audio file; returns the latent (1, T_latent, D_latent) on the CPU."""
+        wav, sr = load_audio(path)
         wav = wav.unsqueeze(0)  # (1, C, T)
         return self.encode_waveform(wav, sr).cpu()
-
-    @staticmethod
-    def load_audio(path: str | Path) -> tuple[torch.Tensor, int]:
-        try:
-            wav, sr = torchaudio.load(str(path))
-        except RuntimeError:
-            import soundfile as sf
-
-            data, sr = sf.read(str(path), dtype="float32")
-            wav = torch.from_numpy(data)
-            if wav.ndim == 1:
-                wav = wav.unsqueeze(0)
-            else:
-                wav = wav.T
-        return wav, sr
