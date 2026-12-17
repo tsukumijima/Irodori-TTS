@@ -8,6 +8,7 @@ from typing import cast
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from .limits import InputLimitExceededError
 from .text_normalization import tag_dropout_text
 
 
@@ -142,24 +143,48 @@ class PretrainedTextTokenizer:
 
 
 def encode_strict(
-    tokenizer: PretrainedTextTokenizer, texts: Sequence[str], limit: int, name: str
+    tokenizer: PretrainedTextTokenizer,
+    texts: Sequence[str],
+    limit: int,
+    name: str,
+    *,
+    present: Sequence[bool] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Token ids (B, S), right-padded, and their mask (B, S) for a batch of strings.
 
     Nothing is truncated: a row with no token or with more than ``limit`` tokens is an
-    error, reported under ``name``.
+    error, reported under ``name``. A row over the limit raises
+    :class:`~irodori_tts.limits.InputLimitExceededError` (a ``ValueError``), which names the
+    limit and the actual count.
     """
     if limit <= 0:
         raise ValueError(f"{name} token limit must be positive")
     encoded = [tokenizer.encode(text) for text in texts]
     for row, ids in enumerate(encoded):
-        if ids.numel() == 0 or ids.numel() > limit:
+        if ids.numel() > limit and (present is None or present[row]):
+            raise InputLimitExceededError(name=f"{name}_tokens", actual=ids.numel(), limit=limit)
+        if ids.numel() == 0:
             raise ValueError(
                 f"{name} row {row}: {ids.numel()} tokens outside [1,{limit}]; truncation is disabled"
             )
     ids = pad_sequence(encoded, batch_first=True, padding_value=tokenizer.pad_token_id)
     mask = torch.arange(ids.shape[1])[None] < torch.tensor([len(x) for x in encoded])[:, None]
     return ids, mask
+
+
+def caption_input_text(kind: str, caption: str) -> str:
+    """
+    v5 のキャプションを、学習時と同じ枠の接頭辞 (`"Voice: "` / `"Style: "`) 付きの入力文字列にする。
+
+    Args:
+        kind (str): キャプションの枠 (`"voice"` または `"style"`)
+        caption (str): キャプション
+
+    Returns:
+        str: トークナイザーへ渡す文字列
+    """
+
+    return kind.title() + ": " + caption
 
 
 def encode_text_conditions(
@@ -215,9 +240,16 @@ def encode_text_conditions(
         ("voice", voices, max_voice_len),
         ("style", styles, max_style_len),
     ):
+        # Keep the trained prefix width even on masked rows. An absent caption
+        # contributes no tokens to the requested limit.
+        present = [bool(caption.strip()) for caption in captions]
         ids, mask = encode_strict(
-            caption_tokenizer, [name.title() + ": " + caption for caption in captions], limit, name
+            caption_tokenizer,
+            [caption_input_text(name, caption) for caption in captions],
+            limit,
+            name,
+            present=present,
         )
-        mask &= torch.tensor([bool(caption.strip()) for caption in captions])[:, None]
+        mask &= torch.tensor(present)[:, None]
         out[name + "_ids"], out[name + "_mask"] = ids, mask
     return out

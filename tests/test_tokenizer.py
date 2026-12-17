@@ -12,6 +12,7 @@ import torch
 from irodori_tts.config import ModelConfig
 from irodori_tts.duration_units import bracket_token_codes
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
+from irodori_tts.limits import InputLimitExceededError
 from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.text_normalization import SCOPED_ANNOTATION_TOKENS, strip_annotation_tags
 from irodori_tts.token_split import FORCE_SPLITS, SPLIT_TOKENIZER_REPO
@@ -288,5 +289,7 @@ class RareTokenSplitTests(unittest.TestCase):
         # The text limit counts the tokens the model receives.
         limit = len(ids(self.plain, text))
         run(default, replace(request, max_text_len=limit))
-        with self.assertRaisesRegex(ValueError, f"tokens outside \\[1,{limit}\\]"):
+        with self.assertRaises(InputLimitExceededError) as raised:
             run(splitting, replace(request, max_text_len=limit))
+        self.assertEqual(raised.exception.limit, limit)
+        self.assertGreater(raised.exception.actual, limit)

@@ -18,7 +18,9 @@ class InputLimitExceededError(ValueError):
             limit (int): 許容される上限
         """
 
-        super().__init__(f"Input limit exceeded: {name}={actual}, limit={limit}.")
+        super().__init__(
+            f"Input limit exceeded: {name}={actual}, limit={limit} (truncation is disabled)."
+        )
         self.name = name
         self.actual = actual
         self.limit = limit
