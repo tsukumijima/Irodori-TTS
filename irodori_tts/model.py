@@ -532,8 +532,26 @@ class TextToLatentRFDiT(nn.Module):
             return speaker.to(text), speaker_mask.to(device=text.device)
         if isinstance(inversion, SpeakerInversionEmbedding):
             return inversion(batch_size=text.shape[0], device=text.device, dtype=text.dtype)
+        return self.encode_speaker_condition(batch["ref_latent"], batch["ref_mask"])
+
+    def encode_speaker_condition(
+        self, ref_latent: torch.Tensor, ref_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        参照音声から :meth:`encode_conditions` と同じ話者条件を作る。
+        結果を `speaker_state_override` に指定すると、同じ参照音声の再エンコードを省ける。
+
+        Args:
+            ref_latent (torch.Tensor): 参照音声の潜在 (B, S, latent_dim)
+            ref_mask (torch.Tensor): 有効なフレームを示すマスク (B, S)
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: 話者状態 (B, P + 1, speaker_dim) とマスク (B, P + 1)
+                先頭のトークンは有効なパッチの平均
+        """
+
         ref, speaker_mask = patch_sequence_with_mask(
-            batch["ref_latent"], batch["ref_mask"], self.cfg.speaker_patch_size
+            ref_latent, ref_mask, self.cfg.speaker_patch_size
         )
         speaker = self.speaker_norm(self.speaker_encoder(ref, speaker_mask))
         return _prepend_masked_mean_token(speaker, speaker_mask)
