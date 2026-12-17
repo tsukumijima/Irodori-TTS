@@ -437,10 +437,12 @@ uv run --no-sync python infer.py \
   `gradient_checkpointing`.
 - The recipe turns all condition dropout off: the embedding is the speaker source of every
   row.
-- The Duration Predictor is not adapted. It stays frozen and its inputs carry no gradient,
-  so the duration loss in the log is informational; `duration_loss_weight`,
+- The Duration Predictor is not adapted. It stays frozen and by default its inputs carry no
+  gradient, so the duration loss in the log is informational; `duration_loss_weight`,
   `duration_huber_delta` and `duration_style_dropout` only change the logged values, and
   `duration_speaker_dropout` and `duration_voice_dropout` are not used in this mode. With
+  `duration_backprop_to_condition: true` the duration loss reaches the embedding through the
+  frozen predictor, and those three settings shape that gradient as well. With
   `--ref-embed` the predictor reads the first token of the embedding where it was trained on
   the summary token of an encoded reference. `--seconds` sets the length directly and
   `--duration-scale` multiplies the prediction.

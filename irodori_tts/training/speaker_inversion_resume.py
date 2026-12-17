@@ -305,6 +305,9 @@ def validate_speaker_inversion_resume_contract(
         for field in current_train_config.keys() - saved_train_config.keys():
             if field in defaults:
                 saved_train_config[field] = defaults[field]
+    else:
+        # Earlier v5 trainers always detached duration conditions.
+        saved_train_config = {"duration_backprop_to_condition": False, **saved_train_config}
     mismatches = sorted(
         field
         for field in saved_train_config.keys() | current_train_config.keys()

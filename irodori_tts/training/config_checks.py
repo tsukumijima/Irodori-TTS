@@ -265,6 +265,17 @@ def _check_duration(run: RunConfig) -> None:
     _check_unit_interval(train_cfg, "duration_voice_dropout", "duration_style_dropout")
     if train_cfg.duration_huber_delta <= 0:
         raise ValueError(f"duration_huber_delta must be > 0, got {train_cfg.duration_huber_delta}")
+    # Only joint training evaluates the duration loss with attached conditions.
+    if train_cfg.duration_backprop_to_condition:
+        if not model_cfg.use_duration_predictor:
+            raise ValueError(
+                "duration_backprop_to_condition=True requires model.use_duration_predictor=True."
+            )
+        if train_cfg.train_mode != "rf":
+            raise ValueError(
+                "duration_backprop_to_condition=True is only supported for joint "
+                "train_mode='rf' training."
+            )
     uses_adapter = train_config_uses_lora(train_cfg) or train_cfg.speaker_inversion_enabled
     # The v4 recipes train duration jointly with RF.
     v4 = isinstance(model_cfg, V4ModelConfig)

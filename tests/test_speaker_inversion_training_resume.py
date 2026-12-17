@@ -106,6 +106,29 @@ def test_exact_resume_contract_allows_operational_changes(tmp_path: Path) -> Non
     )
 
 
+def test_exact_resume_contract_checks_duration_backprop_to_condition(tmp_path: Path) -> None:
+    """持続時間の損失を話者トークンへ流すかは更新内容を変えるため、保存時の値でだけ再開できる。"""
+
+    manifest_path = tmp_path / "manifest.jsonl"
+    manifest_path.write_text('{"latent_path":"a.pt","text":"a"}\n', encoding="utf-8")
+    train_cfg = _speaker_inversion_config(manifest_path)
+    backprop_cfg = replace(train_cfg, duration_backprop_to_condition=True)
+    for saved_cfg, other_cfg in ((train_cfg, backprop_cfg), (backprop_cfg, train_cfg)):
+        payload = _saved_contract(saved_cfg)
+        validate_speaker_inversion_resume_contract(payload, train_cfg=saved_cfg, world_size=1)
+        with pytest.raises(ValueError):
+            validate_speaker_inversion_resume_contract(payload, train_cfg=other_cfg, world_size=1)
+
+    # この設定を持たない契約は、持続時間の損失を常に切り離していた学習の記録である
+    payload = _saved_contract(train_cfg)
+    del payload[SPEAKER_INVERSION_RESUME_CONTRACT_KEY]["train_config"][
+        "duration_backprop_to_condition"
+    ]
+    validate_speaker_inversion_resume_contract(payload, train_cfg=train_cfg, world_size=1)
+    with pytest.raises(ValueError):
+        validate_speaker_inversion_resume_contract(payload, train_cfg=backprop_cfg, world_size=1)
+
+
 def test_exact_resume_contract_rejects_world_size_change(tmp_path: Path) -> None:
     """プロセス数の変更は、データの分割と乱数の系列を変えるため拒否する。"""
 

@@ -165,6 +165,7 @@ def training_step(
                     t=t,
                     latent_mask=latent_mask,
                     return_duration=True,
+                    duration_backprop_to_condition=train_cfg.duration_backprop_to_condition,
                 )
             else:
                 v_pred = model(batch=batch, x_t=x_t, t=t, latent_mask=latent_mask)

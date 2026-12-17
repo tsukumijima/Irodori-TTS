@@ -42,6 +42,7 @@ SPEAKER_INVERSION_RESUME_FIELDS = (
     "speaker_inversion_enabled",
     "speaker_inversion_tokens",
     "speaker_inversion_init_std",
+    "duration_backprop_to_condition",
 )
 
 
@@ -209,6 +210,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--duration-caption-dropout", type=float, default=None)
     parser.add_argument("--duration-loss-weight", type=float, default=None)
+    parser.add_argument(
+        "--duration-backprop-to-condition",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Let the duration loss of joint train_mode='rf' training update the text, caption "
+            "and speaker conditions (the speaker tokens in Speaker Inversion)."
+        ),
+    )
     parser.add_argument("--duration-speaker-dropout", type=float, default=None)
     parser.add_argument("--duration-voice-dropout", type=float, default=None)
     parser.add_argument("--duration-style-dropout", type=float, default=None)

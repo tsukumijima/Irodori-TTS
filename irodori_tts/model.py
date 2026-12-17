@@ -939,32 +939,46 @@ class TextToLatentRFDiT(nn.Module):
         x = x.to(dtype=x_t.dtype)
         return x * latent_mask[:, :, None]
 
-    def duration_log_frames(self, conditions: Conditions, text_ids: torch.Tensor) -> torch.Tensor:
+    def duration_log_frames(
+        self,
+        conditions: Conditions,
+        text_ids: torch.Tensor,
+        *,
+        detach_conditions: bool = True,
+    ) -> torch.Tensor:
         """Duration Predictor output for encoded conditions: ``log1p(frames)`` per row,
         (B,) float32. ``text_ids`` (B, S) are the token IDs behind ``conditions.text``.
-        The preceding audio is not used."""
+        The preceding audio is not used.
+
+        With ``detach_conditions=False`` the duration loss reaches the text, caption and
+        speaker states (``train.duration_backprop_to_condition``); in Speaker Inversion
+        only the speaker tokens are trainable, so they alone receive it."""
         if self.duration_predictor is None:
             raise RuntimeError("Duration predictor is disabled for this model.")
-        # The duration loss never updates the condition encoders.
+
+        def condition(state: torch.Tensor) -> torch.Tensor:
+            # The predictor normally trains on detached conditions
+            return state.detach() if detach_conditions else state
+
         # LoRA can wrap the predictor, so dispatch on the model family
         if self.is_v4:
             # The voice slot carries the single v4 caption
             return self.duration_predictor(
-                conditions.text.detach(),
+                condition(conditions.text),
                 text_mask=conditions.text_mask,
-                speaker_state=conditions.speaker.detach(),
+                speaker_state=condition(conditions.speaker),
                 has_speaker=conditions.speaker_mask.any(1),
-                caption_state=conditions.voice.detach(),
+                caption_state=condition(conditions.voice),
                 caption_mask=conditions.voice_mask,
             ).float()
         prediction = self.duration_predictor(
-            conditions.text.detach(),
+            condition(conditions.text),
             text_mask=conditions.text_mask,
             text_ids=text_ids,
-            speaker_state=conditions.speaker.detach(),
+            speaker_state=condition(conditions.speaker),
             has_speaker=conditions.speaker_mask.any(1),
-            voice_vec=masked_mean(conditions.voice, conditions.voice_mask).detach(),
-            style_vec=masked_mean(conditions.style, conditions.style_mask).detach(),
+            voice_vec=condition(masked_mean(conditions.voice, conditions.voice_mask)),
+            style_vec=condition(masked_mean(conditions.style, conditions.style_mask)),
         )
         return prediction.float()
 
@@ -995,18 +1009,25 @@ class TextToLatentRFDiT(nn.Module):
         t: torch.Tensor,
         latent_mask: torch.Tensor,
         delta_t: torch.Tensor | None = None,
+        *,
+        duration_backprop_to_condition: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Velocity and Duration Predictor output from one encoding of the batch.
 
         The two keep independent dropout profiles: ``*_drop`` for the velocity,
         ``duration_{speaker,voice,style}_drop`` for the Duration Predictor, which always
-        sees the full transcript.
+        sees the full transcript. ``duration_backprop_to_condition`` lets the duration
+        loss reach the encoded conditions (see :meth:`duration_log_frames`).
         """
         full = self.encode_conditions(batch)
         duration_conditions = full.drop_rows(
             batch, prefix="duration_", names=("speaker", "voice", "style")
         )
-        duration = self.duration_log_frames(duration_conditions, batch["text_ids"])
+        duration = self.duration_log_frames(
+            duration_conditions,
+            batch["text_ids"],
+            detach_conditions=not duration_backprop_to_condition,
+        )
         velocity = self.velocity(x_t, t, full.drop_rows(batch), latent_mask, delta_t)
         return velocity, duration
 
@@ -1021,14 +1042,19 @@ class TextToLatentRFDiT(nn.Module):
         conditions: Conditions | None = None,
         duration_only: bool = False,
         return_duration: bool = False,
+        duration_backprop_to_condition: bool = False,
     ):
         """Training entry point. DDP and ``torch.compile`` wrap only ``forward``, so the
         training operations are all reached through it:
 
         - ``conditions=`` (already encoded): :meth:`velocity`;
         - ``batch`` and ``duration_only=True``: :meth:`duration_from_batch`;
-        - ``batch`` and ``return_duration=True``: :meth:`velocity_and_duration_from_batch`;
+        - ``batch`` and ``return_duration=True``: :meth:`velocity_and_duration_from_batch`,
+          with ``duration_backprop_to_condition``;
         - ``batch`` alone: :meth:`velocity_from_batch`.
+
+        ``duration_only`` always detaches the conditions, whatever
+        ``duration_backprop_to_condition`` says: it trains the predictor of a frozen model.
         """
         if conditions is not None:
             if duration_only or return_duration:
@@ -1042,5 +1068,12 @@ class TextToLatentRFDiT(nn.Module):
         if duration_only:
             return self.duration_from_batch(batch)
         if return_duration:
-            return self.velocity_and_duration_from_batch(batch, x_t, t, latent_mask, delta_t)
+            return self.velocity_and_duration_from_batch(
+                batch,
+                x_t,
+                t,
+                latent_mask,
+                delta_t,
+                duration_backprop_to_condition=duration_backprop_to_condition,
+            )
         return self.velocity_from_batch(batch, x_t, t, latent_mask, delta_t)

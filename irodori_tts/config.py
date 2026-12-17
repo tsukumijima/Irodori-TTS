@@ -362,6 +362,9 @@ class TrainConfig:
     ref_min_seconds: float = 1.0
     ref_max_seconds: float = 120.0
     duration_loss_weight: float = 1.0
+    # In joint RF training the duration loss can also update the conditions.
+    # With Speaker Inversion only the speaker embedding is trainable
+    duration_backprop_to_condition: bool = False
     duration_speaker_dropout: float = 0.1
     duration_voice_dropout: float = 0.1
     duration_style_dropout: float = 0.1

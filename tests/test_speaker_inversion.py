@@ -15,6 +15,7 @@ from irodori_tts.training.checkpoint_init import load_run_base
 from irodori_tts.training.cli import RunConfig
 from irodori_tts.training.condition_dropout import draw_condition_dropout
 from irodori_tts.training.freezing import freeze_for_speaker_inversion
+from irodori_tts.training.step import StepContext, training_step
 from tests.support import (
     batch,
     make_nonzero,
@@ -63,6 +64,56 @@ class SpeakerInversionTests(unittest.TestCase):
         }
         encoded = model.encode_conditions(direct)
         self.assertEqual(encoded.speaker.shape, (2, 2, model.cfg.speaker_dim))
+
+    def test_duration_loss_contributes_to_the_speaker_update(self):
+        for build in (tiny_model, tiny_v4_model):
+            model = build(use_duration_predictor=True)
+            make_nonzero(model)
+            assert model.duration_predictor is not None
+            # The predictor's zero-initialized layers block all gradients until trained.
+            with torch.no_grad():
+                for parameter in model.duration_predictor.parameters():
+                    parameter.normal_(std=0.1)
+            model.enable_speaker_inversion(num_tokens=2, init_std=0.02)
+            freeze_for_speaker_inversion(model)
+            embedding = model.speaker_inversion.embedding
+            examples = batch()
+            gradients = []
+            duration_gradient = None
+            for enabled in (False, True):
+                config = TrainConfig(
+                    precision="fp32",
+                    speaker_inversion_enabled=True,
+                    speaker_condition_dropout=0.0,
+                    duration_speaker_dropout=0.0,
+                    duration_backprop_to_condition=enabled,
+                    duration_loss_weight=2.0,
+                )
+                context = StepContext(
+                    train_cfg=config,
+                    device=torch.device("cpu"),
+                    use_bf16=False,
+                    use_duration_predictor=True,
+                    v4=model.is_v4,
+                )
+                model.zero_grad(set_to_none=True)
+                torch.manual_seed(42)
+                output = training_step(model, examples, context)
+                if enabled:
+                    (duration_gradient,) = torch.autograd.grad(
+                        output.duration_loss, embedding, retain_graph=True
+                    )
+                    self.assertGreater(duration_gradient.abs().max().item(), 0)
+                output.loss.backward()
+                self.assertTrue(
+                    all(p.grad is None for p in model.parameters() if p is not embedding)
+                )
+                assert embedding.grad is not None
+                gradients.append(embedding.grad.clone())
+            assert duration_gradient is not None
+            torch.testing.assert_close(
+                gradients[1] - gradients[0], config.duration_loss_weight * duration_gradient
+            )
 
 
 class SpeakerInversionBaseTests(unittest.TestCase):

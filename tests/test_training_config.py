@@ -59,6 +59,7 @@ OPTION_FIELDS = {
     "--ref-min-seconds": "ref_min_seconds",
     "--ref-max-seconds": "ref_max_seconds",
     "--duration-loss-weight": "duration_loss_weight",
+    "--duration-backprop-to-condition": "duration_backprop_to_condition",
     "--duration-speaker-dropout": "duration_speaker_dropout",
     "--duration-voice-dropout": "duration_voice_dropout",
     "--duration-style-dropout": "duration_style_dropout",
@@ -104,6 +105,12 @@ OPTION_REQUIREMENTS = {
     "--train-mode": {"model": {"use_duration_predictor": True}, "options": ["--init-checkpoint"]},
     "--speaker-inversion": {"options": ["--init-checkpoint"]},
     "--lora": {"options": ["--init-checkpoint"]},
+    # The duration loss reaches the conditions only in joint training with a predictor.
+    "--duration-backprop-to-condition": {
+        "model": {"use_duration_predictor": True},
+        "train": {"speaker_inversion_enabled": True},
+        "options": ["--init-checkpoint"],
+    },
     "--valid-ratio": {"train": {"valid_every": 5}},
     # The reference length range must stay ordered.
     "--ref-max-seconds": {"train": {"ref_min_seconds": 0.1}},
@@ -340,6 +347,28 @@ class TrainingConfigResolutionTests(unittest.TestCase):
                 {"train": {"lora_enabled": True, "lora_bias": bias}}, "--init-checkpoint", "base.pt"
             )
             self.assertEqual(train_cfg.lora_bias, bias)
+
+    def test_duration_backprop_to_condition_needs_joint_duration_training(self):
+        # A run that would ignore the setting is refused instead of training without it.
+        with self.assertRaises(ValueError):
+            self.resolve({"train": {"duration_backprop_to_condition": True}})
+        for train_mode in ("duration_only", "meanflow_distill"):
+            with (
+                self.subTest(train_mode=train_mode),
+                self.assertRaises(ValueError),
+            ):
+                self.resolve(
+                    {
+                        "model": {"use_duration_predictor": True},
+                        "train": {
+                            "train_mode": train_mode,
+                            "duration_backprop_to_condition": True,
+                            "teacher_checkpoint": "teacher.pt",
+                        },
+                    },
+                    "--init-checkpoint",
+                    "teacher.pt",
+                )
 
     def test_precision_is_read_without_regard_to_case(self):
         # The value that is checked is the value that selects autocast.
