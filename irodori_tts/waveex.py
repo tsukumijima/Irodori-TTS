@@ -250,7 +250,7 @@ def _idwt1d(cA: torch.Tensor, cD: torch.Tensor, wavelet: str) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(frozen=True)
 class WaveExConfig:
     """
     Configuration for a WaveEx-accelerated sampling run.
