@@ -148,7 +148,6 @@ include = [
     "gradio_app.py",
     "infer.py",
     "prepare_manifest.py",
-    "prepare_speaker_inversion_base.py",
     "quantize_checkpoint.py",
     "train.py",
 ]

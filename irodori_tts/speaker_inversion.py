@@ -4,43 +4,18 @@ encoded reference audio, trained with the rest of the model frozen and stored as
 
 from __future__ import annotations
 
-import hashlib
 import math
 from pathlib import Path
 
 import torch
 import torch.nn as nn
-from safetensors import safe_open
 from safetensors.torch import load_file as load_safetensors_file
 from safetensors.torch import save_file as save_safetensors_file
 
 
 SPEAKER_INVERSION_UNCOND_MODES = {"mask", "noise"}
 SPEAKER_INVERSION_SAFETENSORS_SUFFIX = ".speaker.safetensors"
-SPEAKER_INVERSION_BASE_SAFETENSORS_SUFFIX = ".speaker-base.safetensors"
 SPEAKER_EMBEDDING_KEY = "speaker_embedding"
-SPEAKER_PRE_NORM_EMBEDDING_KEY = "speaker_pre_norm_embedding"
-SPEAKER_INVERSION_BASE_FORMAT_VERSION = "2"
-
-
-def speaker_inversion_checkpoint_sha256(path: str | Path) -> str:
-    """
-    Speaker Inversion の基準状態を生成した checkpoint の SHA-256 を計算する。
-
-    Args:
-        path (str | Path): ハッシュを計算する checkpoint のパス
-
-    Returns:
-        str: 16進表記の SHA-256
-    """
-
-    source = Path(path).expanduser()
-    hasher = hashlib.sha256()
-    # Checkpoint paths are portable, but their bytes define the encoder that produced the base.
-    with source.open("rb") as checkpoint_file:
-        while chunk := checkpoint_file.read(1024 * 1024):
-            hasher.update(chunk)
-    return hasher.hexdigest()
 
 
 def normalize_speaker_embedding_tensor(
@@ -193,116 +168,6 @@ def load_speaker_inversion_payload(
 
     out = normalize_speaker_inversion_payload(raw)
     return out
-
-
-def load_speaker_inversion_base_payload(
-    path: str | Path,
-    *,
-    expected_checkpoint: str | Path | None = None,
-    expected_speaker_dim: int | None = None,
-    expected_speaker_patch_size: int | None = None,
-) -> dict[str, torch.Tensor]:
-    """Load a pre-normalization speaker state extracted from an ordinary reference."""
-
-    source = Path(path).expanduser()
-    if not source.name.endswith(SPEAKER_INVERSION_BASE_SAFETENSORS_SUFFIX):
-        raise ValueError(
-            "Speaker Inversion base embeddings must use the "
-            f"{SPEAKER_INVERSION_BASE_SAFETENSORS_SUFFIX!r} suffix: {source}"
-        )
-    with safe_open(str(source), framework="pt", device="cpu") as handle:
-        metadata = handle.metadata() or {}
-    if metadata.get("format_version") != SPEAKER_INVERSION_BASE_FORMAT_VERSION:
-        raise ValueError(
-            "Speaker Inversion base file has an unsupported or missing format_version."
-        )
-    if expected_checkpoint is not None:
-        expected_checkpoint_path = Path(expected_checkpoint).expanduser().resolve()
-        actual_fingerprint = metadata.get("checkpoint_sha256")
-        expected_fingerprint = speaker_inversion_checkpoint_sha256(expected_checkpoint_path)
-        if actual_fingerprint != expected_fingerprint:
-            raise ValueError(
-                "Speaker Inversion base checkpoint mismatch: "
-                f"expected SHA-256 {expected_fingerprint}, got {actual_fingerprint!r}."
-            )
-    if expected_speaker_dim is not None and metadata.get("speaker_dim") != str(
-        int(expected_speaker_dim)
-    ):
-        raise ValueError(
-            "Speaker Inversion base speaker_dim mismatch: "
-            f"expected {int(expected_speaker_dim)}, got {metadata.get('speaker_dim')!r}."
-        )
-    if expected_speaker_patch_size is not None and metadata.get("speaker_patch_size") != str(
-        int(expected_speaker_patch_size)
-    ):
-        raise ValueError(
-            "Speaker Inversion base speaker_patch_size mismatch: "
-            f"expected {int(expected_speaker_patch_size)}, "
-            f"got {metadata.get('speaker_patch_size')!r}."
-        )
-
-    raw = load_safetensors_file(source, device="cpu")
-    if SPEAKER_PRE_NORM_EMBEDDING_KEY not in raw:
-        raise ValueError(
-            f"Speaker Inversion base file is missing '{SPEAKER_PRE_NORM_EMBEDDING_KEY}'."
-        )
-    raw_embedding = raw[SPEAKER_PRE_NORM_EMBEDDING_KEY]
-    if raw_embedding.ndim not in {2, 3}:
-        raise ValueError(
-            f"{SPEAKER_PRE_NORM_EMBEDDING_KEY} must be a rank-2 or rank-3 tensor, "
-            f"got {tuple(raw_embedding.shape)}"
-        )
-    return {
-        SPEAKER_PRE_NORM_EMBEDDING_KEY: normalize_speaker_embedding_tensor(
-            raw_embedding,
-            speaker_dim=(
-                int(raw_embedding.shape[-1])
-                if expected_speaker_dim is None
-                else int(expected_speaker_dim)
-            ),
-            field_name=SPEAKER_PRE_NORM_EMBEDDING_KEY,
-        )
-    }
-
-
-def save_speaker_inversion_base_safetensors(
-    path: str | Path,
-    pre_norm_embedding: torch.Tensor,
-    *,
-    dtype: torch.dtype = torch.float32,
-    metadata: dict[str, str] | None = None,
-) -> None:
-    """Save reference-derived local speaker tokens taken before speaker normalization."""
-
-    target = Path(path).expanduser()
-    if not target.name.endswith(SPEAKER_INVERSION_BASE_SAFETENSORS_SUFFIX):
-        raise ValueError(
-            "Speaker Inversion base output must use the "
-            f"{SPEAKER_INVERSION_BASE_SAFETENSORS_SUFFIX!r} suffix: {target}"
-        )
-    if pre_norm_embedding.ndim not in {2, 3}:
-        raise ValueError(
-            f"{SPEAKER_PRE_NORM_EMBEDDING_KEY} must be a rank-2 or rank-3 tensor, "
-            f"got {tuple(pre_norm_embedding.shape)}"
-        )
-    normalized = normalize_speaker_embedding_tensor(
-        pre_norm_embedding,
-        speaker_dim=int(pre_norm_embedding.shape[-1]),
-        field_name=SPEAKER_PRE_NORM_EMBEDDING_KEY,
-    )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    file_metadata = {
-        "format_version": SPEAKER_INVERSION_BASE_FORMAT_VERSION,
-        "local_tokens": str(int(normalized.shape[0])),
-        "speaker_dim": str(int(normalized.shape[1])),
-    }
-    if metadata is not None:
-        file_metadata.update(metadata)
-    save_safetensors_file(
-        {SPEAKER_PRE_NORM_EMBEDDING_KEY: normalized.to(dtype=dtype)},
-        str(target),
-        metadata=file_metadata,
-    )
 
 
 def save_speaker_inversion_safetensors(
