@@ -28,6 +28,7 @@ from gradio_app import (
 from irodori_tts.inference_runtime import RuntimeKey, SamplingRequest, default_runtime_device
 from irodori_tts.request import check_condition_inputs
 
+
 ALL_SOURCES = (SPEAKER_NONE, SPEAKER_VOICE_CAPTION, SPEAKER_REFERENCE, SPEAKER_EMBEDDING)
 
 
@@ -51,6 +52,7 @@ def stub_runtime(*, meanflow=False, voice_dropout=None, duration_predictor=True,
 
     return SimpleNamespace(
         is_meanflow=meanflow,
+        is_v4=False,
         model_cfg=SimpleNamespace(
             flow_parameterization="meanflow" if meanflow else "rf",
             use_duration_predictor=duration_predictor,
@@ -95,11 +97,31 @@ class GradioAppTests(unittest.TestCase):
             set(gradio_app.COMMON_FIELDS)
             | set(gradio_app.RF_ONLY_FIELDS)
             | set(gradio_app.REFERENCE_FIELDS)
+            | set(gradio_app.V5_CAPTION_FIELDS)
+            | set(gradio_app.V4_CAPTION_FIELDS)
             | {"text", "seed", "seconds", "voice_caption", "ref_wavs", "ref_embed"}
             | {"original_text", "continuation_wav"}
         )
-        # Single-clip and pre-encoded latent inputs, and the bound without a CLI option.
-        not_offered = {"ref_wav", "ref_latent", "ref_latents", "continuation_latent", "min_seconds"}
+        # Single-clip and pre-encoded latent inputs, the bound without a CLI option, and the
+        # values a Python caller computes (speaker and caption conditions, reading spans,
+        # WaveEx).
+        not_offered = {
+            "ref_wav",
+            "ref_latent",
+            "ref_latents",
+            "continuation_latent",
+            "min_seconds",
+            "speaker_condition_override",
+            "caption_state_override",
+            "caption_mask_override",
+            "caption_override_kind",
+            "capture_generated_speaker_condition",
+            "reading_spans",
+            "use_rare_token_split",
+            "reading_extra_text_to_moras",
+            "reading_extra_text_hl",
+            "waveex",
+        }
         self.assertEqual(settable | not_offered, {f.name for f in fields(SamplingRequest)})
         self.assertFalse(settable & not_offered)
         self.assertLessEqual(settable, set(self.controls))
@@ -444,7 +466,7 @@ class GradioAppTests(unittest.TestCase):
         actions = {
             fn.fn.__name__: fn
             for fn in self.demo.fns.values()
-            if fn.concurrency_id == gradio_app.RUNTIME_CONCURRENCY_ID
+            if fn.fn is not None and fn.concurrency_id == gradio_app.RUNTIME_CONCURRENCY_ID
         }
         self.assertEqual(set(actions), {"on_load", "on_unload", "on_generate"})
         named = [

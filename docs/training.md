@@ -415,7 +415,7 @@ uv run --no-sync python train.py \
   --output-dir outputs/v5_speaker_inversion
 ```
 
-The checkpoints hold the embedding alone, for example
+The inference files hold the embedding alone, for example
 `outputs/v5_speaker_inversion/checkpoint_final.speaker.safetensors`. Use one with the same
 base model:
 
@@ -430,14 +430,17 @@ uv run --no-sync python infer.py \
 - `model.use_duration_predictor` must match the base checkpoint (`true` for the released
   model). A base without a Duration Predictor is refused when the config asks for one: the
   predictor would be untrained, frozen and never saved.
-- Such a run cannot be resumed with `--resume`. To continue, start a new run with
-  `--speaker-inversion-init-embedding path/to/checkpoint.speaker.safetensors`.
+- To resume training, replace `--init-checkpoint` with
+  `--resume path/to/checkpoint.speaker.trainer.pt`. This file sits beside the embedding
+  and restores the optimizer, schedule, step, data position and random states.
+  Use `--speaker-inversion-init-embedding path/to/checkpoint.speaker.safetensors` to
+  start a new optimization from the embedding alone.
 - The optimizer is AdamW (Muon has no parameter to work on here).
 - Gradients pass through every diffusion block of the frozen model, so the recipe enables
   `gradient_checkpointing`.
 - The recipe turns all condition dropout off: the embedding is the speaker source of every
   row.
-- The Duration Predictor is not adapted. It stays frozen and by default its inputs carry no
+- The Duration Predictor stays frozen. In the v5 recipe, by default its inputs carry no
   gradient, so the duration loss in the log is informational; `duration_loss_weight`,
   `duration_huber_delta` and `duration_style_dropout` only change the logged values, and
   `duration_speaker_dropout` and `duration_voice_dropout` are not used in this mode. With
@@ -482,9 +485,9 @@ the `checkpoint_best_val_loss_*` files; earlier periodic checkpoints have been d
 
 `--resume` restores the weights, the optimizer and schedule state, the step counter and the
 position in the data, including the middle of an epoch. Use the config of the original run.
-The model sizes, the `sampling` section and `length_repeat` must be unchanged. The state of
-the random number generators is not stored, so the noise and dropout drawn after a resume
-differ from what an uninterrupted run would have drawn.
+The model sizes, the `sampling` section and `length_repeat` must be unchanged. Only Speaker
+Inversion saves the random number generators' states. In other modes, noise and dropout
+after a resume differ from what an uninterrupted run would have drawn.
 
 A LoRA run is resumed from its checkpoint directory:
 
@@ -644,7 +647,7 @@ refuses combinations whose result could not be used. The most common messages:
 | `Config key 'train.x' must be a number, got None` | A value has the wrong type. `null` is only valid for keys whose default is `null`. |
 | `train_mode='rf' trains the model without a Duration Predictor` | Set `model.use_duration_predictor: false` for RF training. |
 | `train_mode='duration_only' requires --init-checkpoint or --resume` | The Duration phase needs a trained flow model to build on. |
-| `LoRA training needs a v5 base checkpoint, but ... holds v4.1 weights` | v4.1 weights can only start full RF training. Train a v5 model first. The same holds for Speaker Inversion and for a MeanFlow teacher. |
+| `LoRA training needs a v5 base checkpoint, but ... holds v4.1 weights` | Use a v5 base for a v5 adapter. For LoRA or Speaker Inversion on v4 or v4.1, choose the corresponding v4 recipe. Only full RF training can initialize a v5 model from v4.1 weights. |
 | `LoRA training needs an RF base checkpoint, but ... holds a MeanFlow model` | Train the adapter on the RF model. |
 | `The base checkpoint ... has a Duration Predictor, but model.use_duration_predictor is false` | For LoRA, the model section must match the base; otherwise the adapter could not be merged. |
 | `The base checkpoint ... has no Duration Predictor, but model.use_duration_predictor is true` | Speaker Inversion cannot add a Duration Predictor. Set `model.use_duration_predictor` to match the base. |

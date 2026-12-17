@@ -1,5 +1,9 @@
 # Parameter reference
 
+> This guide covers the current `master` branch, including the fork's training and
+> inference options. See [Fork-specific parameters](#fork-specific-parameters) for
+> v4 and v4.1 compatibility and the additional inference APIs.
+
 This document lists every setting of Irodori-TTS v5: the three sections of a training
 config, the options of each command-line script, and the fields of the Python inference
 API. Defaults are the values in the code. For what the settings act on, see
@@ -225,7 +229,8 @@ has its own rates (next table).
 
 | Key | Option | Default | Description |
 | --- | --- | --- | --- |
-| `duration_loss_weight` | `--duration-loss-weight` | `1.0` | Weight of the duration loss when it is trained jointly with the RF loss (LoRA on a base with a Duration Predictor). In a Speaker Inversion run the predictor is frozen and the weight only changes the logged loss. |
+| `duration_loss_weight` | `--duration-loss-weight` | `1.0` | Weight of the duration loss when it is trained jointly with the RF loss (LoRA on a base with a Duration Predictor). In a Speaker Inversion run the predictor is frozen; the weight only changes the logged loss unless `duration_backprop_to_condition` is `true`. |
+| `duration_backprop_to_condition` | `--duration-backprop-to-condition` / `--no-duration-backprop-to-condition` | `false` | In joint `train_mode: rf` training, let the duration loss update the text, caption and speaker conditions instead of detaching them. In Speaker Inversion only the speaker tokens are trainable, so they learn from the duration loss too. Requires `use_duration_predictor: true`; `duration_only` and `meanflow_distill` refuse it. A Speaker Inversion `--resume` requires the value of the interrupted run. |
 | `duration_huber_delta` | `--duration-huber-delta` | `0.1` | Delta of the Huber loss on `log1p(frames)`. |
 | `duration_speaker_dropout` | `--duration-speaker-dropout` | `0.1` | Probability that the Duration Predictor does not see the reference of a row. |
 | `duration_voice_dropout` | `--duration-voice-dropout` | `0.1` | The same for the Voice caption. |
@@ -302,10 +307,10 @@ that the config file or the command line also names must agree with it.
 
 | Key | Option | Default | Description |
 | --- | --- | --- | --- |
-| `speaker_inversion_enabled` | `--speaker-inversion` / `--no-speaker-inversion` | `false` | Train only a learned speaker embedding on a frozen model. Requires `train_mode: rf` and `--init-checkpoint` with a v5 RF checkpoint; cannot be combined with LoRA or `--resume`. |
+| `speaker_inversion_enabled` | `--speaker-inversion` / `--no-speaker-inversion` | `false` | Train only a speaker embedding on a frozen RF model. Start with a v4, v4.1 or v5 base via `--init-checkpoint`, or resume from `.speaker.trainer.pt` via `--resume`. Requires `train_mode: rf` without LoRA. |
 | `speaker_inversion_tokens` | `--speaker-inversion-tokens` | `16` | Number of embedding tokens (each `speaker_dim` wide). |
 | `speaker_inversion_init_std` | `--speaker-inversion-init-std` | `0.02` | Standard deviation of the random initialization. |
-| `speaker_inversion_init_embedding` | `--speaker-inversion-init-embedding` | `null` | A `.speaker.safetensors` file to continue from, with the same number of tokens. |
+| `speaker_inversion_init_embedding` | `--speaker-inversion-init-embedding` | `null` | Start a new optimization from a `.speaker.safetensors` embedding with the same number of tokens. |
 
 ### Logging, validation and checkpoints
 
@@ -384,7 +389,7 @@ reports that in the result's `messages`.
 | `codec_precision` | `--codec-precision` | `fp32` | `fp32` or `bf16`. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
-| `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Encode the text without rare long tokens of the `sbintuitions/modernbert-ja-310m` tokenizer (an error for a checkpoint with another tokenizer). Captions and tags are not affected. Off by default: the rule has not been evaluated on v5. |
+| `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `None` | Split rare long tokens in the transcript only. The default enables splitting on v4 and v4.1 with the `sbintuitions/modernbert-ja-310m` tokenizer and leaves it off on v5. Explicitly enabling it with another tokenizer is an error. |
 
 ### `SamplingRequest`: text, captions and adapter
 
@@ -433,7 +438,7 @@ reports that in the result's `messages`.
 | Field | Option | Default | Description |
 | --- | --- | --- | --- |
 | `num_steps` | `--num-steps` | `None` | Sampling steps. `None`: 40 for an RF checkpoint, 4 for a MeanFlow checkpoint. |
-| `seed` | `--seed` | `None` | Seed of the initial noise; `None` draws a random one (reported as `used_seed`). Candidate `i` uses `seed + 100000 * i`. |
+| `seed` | `--seed` | `None` | Seed of the initial noise. `None` draws a random one (reported as `used_seed`). On v5, candidate `i` uses `seed + 100000 * i`. On v4 and v4.1, or with `speaker_uncond_mode=noise`, all candidates of a request share one random stream. |
 | `num_candidates` | `--num-candidates` | `1` | Number of candidates generated in one batched pass. |
 | `context_kv_cache` | `--context-kv-cache` / `--no-context-kv-cache` | `True` | Project the condition keys and values once and reuse them at every step. |
 | `rf_cuda_graph` | `--rf-cuda-graph` / `--no-rf-cuda-graph` | `False` | Replay RF velocity evaluations on NVIDIA CUDA. Graphs are captured per request and CFG branch, adding setup time and GPU memory. Use with one active CUDA inference at a time. Other devices and MeanFlow use the ordinary sampler. |
@@ -621,3 +626,257 @@ Layers outside the selected profile are stored in bfloat16.
 | --- | --- |
 | `IRODORI_ATTENTION_BACKEND=sdpa` | Do not use the FlashAttention-3 kernels in the two latent encoders even when the `flash_attn_interface` module is installed. |
 | `IRODORI_SDPA_CUDNN=0` | Remove cuDNN from the attention backends tried for masked attention in the latent encoders. |
+
+## Fork-specific parameters
+
+The settings below exist only in this fork. Where they change the meaning of an upstream
+setting described above, the difference is stated here.
+
+### v4 and v4.1 checkpoints
+
+`Aratako/Irodori-TTS-v4-Small` and `Aratako/Irodori-TTS-v4.1-Small` share the same model
+architecture. The latter updates the Duration Predictor weights. Both use `V4ModelConfig`
+and the original tensor names and registration order. The model configuration keys identify
+the family for training, inference and export. The v4.1 instructions below apply to both.
+
+A v4.1 model differs from v5 in what it is conditioned on:
+
+- One caption (`caption`) describes voice and delivery together and can be combined with
+  reference audio or a Speaker Inversion embedding. It has no `Voice: ` prefix. The Voice
+  and Style captions, continuation (`original_text`, `continuation_wav`,
+  `continuation_latent`) and annotation tags of v5 are not available.
+- Text is normalized with the rules v4.1 was trained with.
+- The reference uses only complete speaker patches; frames past the last complete patch are
+  ignored.
+- Generation is limited to 750 frames (30 seconds), the v4.1 training clip length.
+- The Duration Predictor is the v4.1 one (token sum with adaptive normalization on the
+  speaker and the caption), not the v5 scope predictor. MeanFlow is not supported.
+
+The recipes `configs/train_v4_small.yaml`, `configs/train_v4_small_lora.yaml` and
+`configs/train_v4_small_speaker_inversion.yaml` train v4.1 models; their `model` sections
+repeat the released v4.1-Small architecture. A v4.1 run requires `sampling.full_probability:
+1.0` (there is no preceding audio) and `tag_dropout: 0.0` (there are no tags), and it can
+train the flow model and the Duration Predictor jointly. The manifest of a v4.1 run reads
+the caption from a `caption` column, a string or an array of strings (one is drawn per read).
+When that column is absent, `voice_captions` supplies the candidates. To prepare a dataset,
+use `prepare_manifest.py --model-family v4` for the original normalization rules and
+`--caption-column caption` if captions are available. The default family is v5.
+
+An exported v4.1 checkpoint (`convert_checkpoint_to_safetensors.py`) stores the v4.1 model
+config with `max_text_len`, `max_caption_len` and `ref_max_seconds`, in the format the v4.1
+code wrote.
+
+### Training (`train`) additions
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `optimizer` | `--optimizer` | `muon` | Adds `radam` to the upstream choices. `radam` partitions the parameters and applies weight decay like `adamw`; only the update rectification differs. |
+| `max_caption_len` | `--max-caption-len` | `512` | Token limit of the caption of a v4.1 model. A longer caption is an error. Ignored by v5 models. |
+| `caption_condition_dropout` | `--caption-condition-dropout` | `0.1` | Probability of dropping the caption of a v4.1 model. It is drawn independently of the speaker dropout, because v4.1 uses the caption together with the reference. |
+| `duration_caption_dropout` | `--duration-caption-dropout` | `0.1` | Probability of dropping the caption for the v4.1 Duration Predictor loss. |
+| `manifest_metadata_path` | `--manifest-metadata-path` | `null` | A JSON object file recorded in the metadata of every saved LoRA adapter, to identify the training data. |
+| `manifest_label_filter` | `--manifest-label-filter` | `null` | A description of the manifest selection, recorded in the metadata of every saved LoRA adapter. |
+
+A LoRA checkpoint writes `lora_metadata` beside the adapter: the base checkpoint, and the two
+manifest fields above when they are set.
+
+`--init-checkpoint` also accepts a v4.1 checkpoint when the `model` section is a v4.1 model
+config. `ref_min_seconds` and `ref_max_seconds` are checked against each other: `ref_max_seconds:
+0` disables reference concatenation, any other value must not be below `ref_min_seconds`.
+
+### Speaker Inversion
+
+The speaker tokens must fit the frozen base's reference limit at inference. Training uses
+the limit stored in that checkpoint even when the recipe specifies a different reference
+length. A v4 base with an explicit `ref_max_seconds: 0` has no reference limit.
+
+Every periodic and final
+`.speaker.safetensors` embedding is written together with a `.speaker.trainer.pt` file that
+holds the embedding, optimizer, scheduler, step, data-loader position and the random-number
+state of every rank. Pass that file to `--resume` to continue from the next batch. Bitwise
+reproducibility also requires deterministic kernels. The file records the frozen base
+checkpoint, so `--init-checkpoint` is not needed while the base stays at its recorded path.
+
+A resume is rejected before any state is restored when the manifest contents, a training
+setting that changes the updates, or the number of processes differ. The output directory,
+logging, `save_every`, `valid_every`, `checkpoint_best_n`, W&B settings and `max_steps` may
+change. When checkpoint retention deletes an embedding, its `.speaker.trainer.pt` file is
+deleted with it.
+
+With a v4 or v5 base that includes a Duration Predictor, pass
+`--duration-backprop-to-condition` to train the speaker tokens with both losses.
+The base, including the predictor, stays frozen. On resume the saved choice is inherited
+unless explicitly specified, in which case it must match.
+
+New runs initialize the embedding at random unless `--speaker-inversion-init-embedding`
+supplies an existing embedding. Both start with fresh optimizer and data state.
+An embedding longer than the reference cap of the checkpoint allows (see
+`InferenceRuntime.max_speaker_tokens` below) is rejected at inference instead of being cut.
+
+### Inference additions
+
+`RuntimeKey`:
+
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `enable_watermark` | `--enable-watermark` / `--no-enable-watermark` | `False` | Embed the SilentCipher watermark into the generated audio. Upstream always embeds it; this fork leaves it off unless asked. |
+| `reading_lora_adapter` | `--reading-lora-adapter` | `None` | Reading and accent control LoRA (`adapter.safetensors`) for the text encoder of a v4.1 checkpoint. An error for a v5 checkpoint. |
+
+`SamplingRequest`:
+
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `caption` | `--caption` | `None` | The single caption of a v4.1 checkpoint. An error for a v5 checkpoint. |
+| `max_caption_len` | `--max-caption-len` | `None` | Token limit of the v4.1 caption; `None` uses the checkpoint's. A limit above the trained one is an error. |
+| `cfg_scale_caption` | `--cfg-scale-caption` | `3.0` | Guidance scale of the v4.1 caption, applied in the `[cfg_min_t, cfg_max_t]` interval of text and speaker. |
+| `strict_duration_limit` | `--strict-duration-limit` / `--no-strict-duration-limit` | `True` | Raise `InputLimitExceededError` when the predicted length exceeds `max_seconds`, instead of cutting the speech short. |
+| `waveex` | `--waveex*` (below) | `None` | WaveEx extrapolation settings (`irodori_tts.waveex.WaveExConfig`), RF checkpoints only. |
+| `speaker_condition_override` | - | `None` | A precomputed `SpeakerCondition` (from `InferenceRuntime.encode_speaker_condition()` or a previous result). It takes precedence over reference audio or `ref_embed` on the original request. |
+| `caption_state_override` / `caption_mask_override` / `caption_override_kind` | - | `None` | A precomputed caption state `(1, tokens, caption_dim)` and its bool mask `(1, tokens)` (from `InferenceRuntime.encode_caption_condition()`, possibly edited), set together. They replace the encoded caption for both generation and the Duration Predictor. On v5 checkpoints, `caption_override_kind` selects `"style"` (default, matching `encode_caption_condition()`) or `"voice"`. |
+| `capture_generated_speaker_condition` | - | `False` | Encode the first generated candidate with the Speaker Encoder and return it as `SamplingResult.speaker_condition`, to keep a voice across later requests. |
+| `reading_spans` | - | `None` | Reading and accent spans on the raw text, applied with `reading_lora_adapter` (see below). |
+| `use_rare_token_split` | - | `None` | Per-request override of `RuntimeKey.split_rare_tokens`; `None` follows the runtime. |
+| `reading_extra_text_to_moras` / `reading_extra_text_hl` | - | `None` | Callbacks that give readings and High/Low pitch for characters added when a span is widened to token boundaries; the built-in kana fallback is used when omitted. |
+
+Limits are never truncated: a text, caption or Speaker Inversion embedding longer than the
+checkpoint was trained with, or a requested `max_text_len` / `max_caption_len` above the
+trained limit, raises `InputLimitExceededError` (exported from
+`irodori_tts.inference_runtime`).
+
+WaveEx options of `infer.py` build `SamplingRequest.waveex`. WaveEx evaluates the model at
+selected steps and extrapolates the others; it is off by default because it changes the
+generated audio, so compare outputs before using a schedule. It assumes uniformly spaced
+steps.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--waveex` / `--no-waveex` | disabled | Enable WaveEx. While it is disabled, the other options have no effect and a warning names each one that differs from its default. |
+| `--waveex-ode-steps` | `auto` | Comma-separated zero-based steps that run the model. `auto` rescales `0,1,2,5,10,20` of a 40-step schedule to `--num-steps`. Step 0 is always included. |
+| `--waveex-wavelet` | `haar` | Wavelet basis. Longer filters need a larger `--waveex-history-size`. |
+| `--waveex-taylor-order` | `1` | Taylor extrapolation order: `1` or `2`. |
+| `--waveex-history-size` | `2` | Latents kept for the extrapolation. `2` extrapolates the latents directly; `4` or more uses the wavelet decomposition. |
+| `--waveex-high-freq-mode` | `extrapolate` | High-frequency band: `extrapolate`, `freeze` or `zero`. |
+
+`SamplingResult.speaker_condition` holds the captured `SpeakerCondition` when
+`capture_generated_speaker_condition` was set, else `None`.
+
+Additional public names of `irodori_tts.inference_runtime`: `CaptionCondition`,
+`InputLimitExceededError`, `InputLimits`, `InputTokenCounts`, `SpeakerCondition`, and the following `InferenceRuntime` members:
+
+- `encode_speaker_condition(request)`: the speaker state of a reference or `ref_embed`, with
+  the request's LoRA adapter applied.
+- `encode_caption_condition(caption, *, kind=None)`: the state of a caption, encoded like
+  synthesis encodes it (with the base model, without a runtime LoRA adapter). On v4.1
+  checkpoints, `kind` may be `None` or `"voice"` and encodes the single caption; on v5
+  checkpoints, `kind` defaults to `"style"` and also accepts `"voice"`. An error for an empty
+  caption or an unsupported `kind`.
+- `input_limits`: the token limits the checkpoint was trained with (`max_text_tokens`,
+  `max_caption_tokens` for v4.1, `max_voice_tokens` / `max_style_tokens` for v5, 0 for the
+  captions a model family does not have), `max_speaker_tokens` and `max_seconds` (the longest
+  audio of one pass).
+- `count_input_tokens(text, caption=None, *, voice_caption=None, style_caption=None,
+  use_rare_token_split=None)`: token counts with BOS, normalized and tokenized as synthesis
+  does (v5 captions with their `"Voice: "` / `"Style: "` prefix). Counts over the limits are
+  returned, not raised; a caption the model family does not have is an error.
+- `max_speaker_tokens` and `is_v4`.
+
+`save_wav` writes `.wav` as 16-bit PCM and `.flac` as 24-bit PCM.
+
+### Reading and accent control (v4.1, Python API)
+
+The runtime uses `irodori_tts.reading_lora.V4ScopedTextLoRAController` when
+`RuntimeKey.reading_lora_adapter` is set. Given `SamplingRequest.reading_spans`, the runtime
+encodes the text twice and splices the results:
+
+- Each `ReadingSpan` (`char_start`, `char_end`, `reading_moras`, optional `hl`,
+  `has_final_drop`) is given on the raw text and moved to the normalized text with
+  `normalize_text_with_char_spans()`; spans whose characters normalization removes are
+  dropped. A span without `hl` sets the reading only; with `hl` it also sets the High/Low
+  pitch of each mora.
+- Spans are widened to the tokens they overlap, and the added characters are read with the
+  `reading_extra_text_*` callbacks. Spans sharing a token are merged.
+- Pass 1 encodes the plain text without the LoRA. The Duration Predictor uses it, so the
+  length and every token outside the spans match a request without spans.
+- Pass 2 encodes each span with the LoRA, and those tokens replace the span in pass 1 for the
+  diffusion text condition. A pass 2 row or spliced sequence over the text limit raises
+  `InputLimitExceededError` before the text encoder runs.
+
+The adapter must hold LoRA weights for every text backbone layer and the text projector and
+record `alpha` in its metadata; adapters with missing keys, mismatched shapes or no `alpha`
+are rejected.
+
+Related helpers: `irodori_tts.text_normalization.normalize_text_with_char_spans(text,
+char_spans, *, v4)` applies the inference normalization of the model family and maps
+character spans onto the normalized text; `PretrainedTextTokenizer.encode_with_offsets()`
+returns token IDs with character offsets (`(-1, 0)` for BOS), and `with_rare_token_split()`
+returns a tokenizer that splits rare long tokens.
+
+### Reading and accent control (v5, Python API)
+
+`irodori_tts.reading_lora.V5ScopedTextLoRAController(model, adapter_path, *, rank=16,
+alpha=32.0, expected_metadata=None)` injects a reading and accent control LoRA into the
+transcript path of a v5 model only: the linear layers of every transcript backbone layer and
+of the transcript projector (the tensor names of the v4.1 adapters). The caption backbone and
+the DiT are not touched. The LoRA matrices are kept and applied in float32 whatever the model
+precision; with the LoRA off the output is bit-identical to the model without it.
+
+- The adapter is checked before the model changes: tensor names, shapes and rank, `alpha`
+  in its metadata, and the metadata `{"model_generation": "v5-Small"}` updated with
+  `expected_metadata` (for example the identifier of the token split rules it was trained
+  with). A rejected adapter leaves the model as it was.
+- A second controller on the same model reuses the injected layers and only replaces the
+  LoRA matrices.
+- `text_lora_scope(enabled)` switches the LoRA inside a `with` block and
+  `encode_text_state(input_ids, mask, *, enable_lora)` encodes a transcript. The switch is a
+  module attribute: do not encode with one model from several threads at once.
+
+`encode_v5_two_pass_text(controller, plan, *, enable_lora=True)` encodes a two-pass plan made
+by the caller's tokenizer. The plan has `plain_ids`, `pad_id` and `span_sequences` in
+ascending token order; each sequence has `span` (`tok_start`, `tok_end` on `plain_ids`),
+`tagged_ids`, `dit_visible` and `is_outer`. Pass 1 encodes `plain_ids` without the LoRA,
+pass 2 encodes all sequences in one batch with it, and the visible inner tokens of each
+sequence replace its span. The result (`EncodedTwoPassText`) holds the spliced state for the
+DiT and the pass 1 state and ids for the Duration Predictor. Without sequences, or with
+`enable_lora=False`, only pass 1 runs.
+
+### Low-level API
+
+Building blocks for inference pipelines that run the model their own way. Each is the code
+the bundled runtime uses, so a pipeline built from them reproduces it.
+
+- `irodori_tts.rf`: `compute_time_schedule`, `compute_tag_coefficients`,
+  `resolve_guidance_scales` (checks that the intervals are finite),
+  `resolve_active_guidance_per_step`, `drop_speaker_condition` (the speaker-unconditional
+  branch, which also masks the preceding audio of rows that have a speaker) and
+  `combine_guided_velocity` (the guided velocity from blocks of rows: the conditioned branch,
+  then one dropped branch per name). `sample_euler_rf_cfg` is built from them.
+- `irodori_tts.codec`: `plan_dacvae_windows`, `decode_latent_windowed` and
+  `warm_up_latent_decoder` decode a latent with a decoder that accepts a bounded number of
+  frames (`DACVAE_WINDOW_MIN_FRAMES` to `DACVAE_WINDOW_MAX_FRAMES`). A latent shorter than the
+  minimum is decoded directly; a longer one is decoded in windows that overlap by
+  `DACVAE_WINDOW_OVERLAP_FRAMES` on each side, and only the middle of each window is kept.
+  Any object with `decode_latent(latent)` (`LatentDecoder`) can be used.
+- `irodori_tts.checkpoint.load_model_in_dtype(path, *, device, dtype)`: builds the model on
+  the CPU, casts it there and then moves it, so the device never holds the stored-precision
+  copy; returns the model in eval mode with the `InferenceDefaults` of its model family.
+- `TextToLatentRFDiT.encode_caption(kind, ids, mask)`: the normalized state of a `"voice"` or
+  `"style"` caption, as `encode_conditions` computes it. A v4.1 model has the `"voice"` slot
+  only.
+
+### `gradio_app.py` additions
+
+The page adds the controls of the fields above: the v4.1 caption, its guidance scale and
+token limit (shown for v4.1 checkpoints), `strict_duration_limit`, `enable_watermark` and
+`reading_lora_adapter`.
+
+### Checkpoint tools
+
+`convert_checkpoint_to_safetensors.py` reads v4.1 training checkpoints as well, and writes
+the checkpoint and its `tokenizer/` into a temporary directory first, so an interrupted
+conversion does not leave a partial output.
+
+`quantize_checkpoint.py` differs from upstream:
+
+- `int4-weight-only` requires `--device` to be `cuda` or `xpu` (checked before loading), and
+  the INT4 weights are packed in the layout of that device.
+- The output is written through a temporary directory like the conversion above.

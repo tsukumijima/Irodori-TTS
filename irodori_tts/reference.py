@@ -10,12 +10,14 @@ import math
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 import torch
 
 from .audio_io import load_audio
 from .codec import DACVAECodec, coerce_latent_shape
 from .request import SamplingRequest
+
 
 # Encoded reference waveforms kept per runtime.
 REFERENCE_CACHE_SIZE = 32
@@ -34,9 +36,12 @@ def reference_paths(req: SamplingRequest) -> tuple[list[str], list[str]]:
         raise ValueError("ref_latent and ref_latents cannot be used together.")
     if wav_paths and latent_paths:
         raise ValueError("Waveform and latent reference inputs cannot be mixed.")
-    if any(not isinstance(path, str) or not path.strip() for path in wav_paths):
+
+    if any(not isinstance(path, str) or not path.strip() for path in cast(list[object], wav_paths)):
         raise ValueError("Reference waveform paths must be non-empty strings.")
-    if any(not isinstance(path, str) or not path.strip() for path in latent_paths):
+    if any(
+        not isinstance(path, str) or not path.strip() for path in cast(list[object], latent_paths)
+    ):
         raise ValueError("Reference latent paths must be non-empty strings.")
     return wav_paths, latent_paths
 
@@ -147,7 +152,7 @@ class ReferenceWavCache:
 
     def __init__(self, max_entries: int = REFERENCE_CACHE_SIZE) -> None:
         self.max_entries = max_entries
-        self._entries: OrderedDict[tuple, tuple[torch.Tensor, list[str]]] = OrderedDict()
+        self._entries: OrderedDict[tuple[Any, ...], tuple[torch.Tensor, list[str]]] = OrderedDict()
 
     def encode(
         self,

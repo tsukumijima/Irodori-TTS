@@ -235,6 +235,8 @@ class RareTokenSplitTests(unittest.TestCase):
             voice_caption=f"{RARE[0]}の応援団のような声",
             style_caption=f"{RARE[1]}を語るように",
             max_seconds=0.5,
+            # The random model predicts a longer length; cut it to the limit.
+            strict_duration_limit=False,
             num_steps=2,
             seed=3,
             cfg_scale_tag=5.0,

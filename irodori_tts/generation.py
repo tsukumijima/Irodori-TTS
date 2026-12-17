@@ -148,7 +148,7 @@ def generate_latents(
             # The speaker noise comes from the same stream as the initial noise, so the
             # sampler draws both, from the first row's seed.
             common["seed"] = seeds[0]
-        else:
+        elif meanflow or not rf_options or "initial_noise" not in rf_options:
             common["initial_noise"] = pad_latents(
                 [
                     draw_initial_noise(

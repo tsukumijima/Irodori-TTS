@@ -11,7 +11,7 @@ from unittest.mock import patch
 import torch
 
 import infer
-from irodori_tts.inference_runtime import SamplingRequest
+from irodori_tts.inference_runtime import RuntimeKey, SamplingRequest
 
 
 class InferCliTests(unittest.TestCase):
@@ -55,8 +55,12 @@ class InferCliTests(unittest.TestCase):
 
     def test_defaults_are_those_of_the_request(self):
         key, request = self.run_cli()
+        assert request is not None
         self.assertFalse(request.rf_cuda_graph)
-        self.assertIs(key.split_rare_tokens, False)
+        self.assertEqual(
+            key.split_rare_tokens,
+            RuntimeKey(checkpoint=key.checkpoint, model_device=key.model_device).split_rare_tokens,
+        )
         defaults = SamplingRequest(text="hi")
         for name in (
             "t_schedule_mode",
@@ -108,6 +112,7 @@ class InferCliTests(unittest.TestCase):
             "bf16",
             "--split-rare-tokens",
         )
+        assert request is not None
         self.assertEqual(request.t_schedule_mode, "sway")
         self.assertEqual(request.sway_coeff, -0.8)
         self.assertIs(request.context_kv_cache, False)
@@ -151,6 +156,7 @@ class InferCliTests(unittest.TestCase):
             "bf16",
             "--no-codec-deterministic-decode",
         )
+        assert request is not None
         self.assertEqual(request.text, "hi")
         self.assertEqual(request.voice_caption, "low")
         self.assertTrue(request.rf_cuda_graph)

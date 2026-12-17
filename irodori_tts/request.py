@@ -7,19 +7,29 @@ the fields of a request into the resolved values of a :class:`RequestPlan`.
 
 Units: ``*_seconds`` are seconds of audio, ``*_len`` are token counts, frames are codec
 latent frames (``codec.FRAMES_PER_SECOND`` per second).
+
+A v4.1 model takes one ``caption`` instead of the voice and style captions, and no
+continuation; :func:`check_model_family_inputs` checks the fields against the model.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
 from .guidance import DEFAULT_TAG_SCALE, CfgGuidance
-from .text_normalization import normalize_text, tag_dropout_text
+from .limits import InputLimitExceededError
+from .text_normalization import normalize_text, normalize_v4_text, tag_dropout_text
+
+
+if TYPE_CHECKING:
+    from .reading_lora import ExtraTextHLFn, ExtraTextToMorasFn, ReadingSpan
+    from .waveex import WaveExConfig
+
 
 DEFAULT_RF_STEPS = 40
 DEFAULT_MEANFLOW_STEPS = 4
@@ -27,6 +37,83 @@ DEFAULT_MEANFLOW_STEPS = 4
 DEFAULT_SPEAKER_KV_MIN_T = 0.9
 # Values of ``lora_adapter`` that select the base model, like None.
 BASE_MODEL_ADAPTER_NAMES = {"", "none", "null", "off", "disable", "disabled", "base"}
+
+
+@dataclass(frozen=True)
+class SpeakerCondition:
+    """
+    参照音声や話者埋め込みから取得した話者条件を保持する。
+    :meth:`~irodori_tts.inference_runtime.InferenceRuntime.encode_speaker_condition` の戻り値。
+    :attr:`SamplingRequest.speaker_condition_override` に渡すと参照音声の再処理を省ける。
+
+    Attributes:
+        state (torch.Tensor): 要約トークンを先頭に含む話者状態 `(1, tokens, speaker_dim)`
+        mask (torch.Tensor): 話者状態の有効トークンを示す `(1, tokens)` のマスク
+    """
+
+    state: torch.Tensor
+    mask: torch.Tensor
+
+
+@dataclass(frozen=True)
+class CaptionCondition:
+    """
+    キャプションの状態と有効トークンの範囲を保持する。
+
+    :meth:`~irodori_tts.inference_runtime.InferenceRuntime.encode_caption_condition` の戻り値。
+    合成時にキャプションの代わりに使う場合は、状態を `caption_state_override` に指定する。
+    対応するマスクは `caption_mask_override` に指定する。
+
+    Attributes:
+        state (torch.Tensor): 正規化済みのキャプションの状態 `(1, tokens, caption_dim)`
+        mask (torch.Tensor): キャプションの有効トークンを示す `(1, tokens)` のマスク
+    """
+
+    state: torch.Tensor
+    mask: torch.Tensor
+
+
+@dataclass(frozen=True)
+class InputLimits:
+    """
+    チェックポイントに記録された入力の上限。
+    v4 系は `caption`、v5 は `voice_caption` と `style_caption` を使う。
+    対応していないキャプションの上限は0とする。
+
+    Attributes:
+        max_text_tokens (int): 本文のトークン上限 (BOS 込み)
+        max_caption_tokens (int): v4.1 の単一キャプションのトークン上限 (v5 では 0)
+        max_voice_tokens (int): v5 の声質キャプションの上限 (接頭辞 `"Voice: "` を含む)
+        max_style_tokens (int): v5 のスタイルキャプションの上限 (接頭辞 `"Style: "` を含む)
+        max_speaker_tokens (int | None): 話者条件の最大トークン数 (参照音声の上限がなければ None)
+        max_seconds (float): 1回の生成で作れる音声の最大秒数 (学習時のクリップ長)
+    """
+
+    max_text_tokens: int
+    max_caption_tokens: int
+    max_voice_tokens: int
+    max_style_tokens: int
+    max_speaker_tokens: int | None
+    max_seconds: float
+
+
+@dataclass(frozen=True)
+class InputTokenCounts:
+    """
+    合成と同じ正規化・トークン化の規則で数えた入力のトークン数 (BOS 込み)。
+    与えられなかったキャプションと空のキャプションは 0 になる。
+
+    Attributes:
+        text_tokens (int): 正規化後の本文のトークン数
+        caption_tokens (int): v4.1 の単一キャプションのトークン数
+        voice_tokens (int): v5 の声質キャプションのトークン数 (`"Voice: "` の接頭辞込み)
+        style_tokens (int): v5 のスタイルキャプションのトークン数 (`"Style: "` の接頭辞込み)
+    """
+
+    text_tokens: int
+    caption_tokens: int
+    voice_tokens: int
+    style_tokens: int
 
 
 @dataclass
@@ -42,6 +129,10 @@ class SamplingRequest:
     ``cfg_guidance_mode`` and the ``cfg_*``, ``truncation_factor``, ``rescale_*``,
     ``speaker_kv_*``, ``speaker_uncond_mode``, ``t_schedule_mode`` and ``sway_coeff`` fields
     apply to RF models; a MeanFlow model has its guidance distilled in and ignores them.
+
+    A v4.1 model takes ``caption`` (guided by ``cfg_scale_caption`` on the interval of
+    ``cfg_min_t`` / ``cfg_max_t``) together with any speaker source, and neither the voice and
+    style captions nor a continuation.
     """
 
     text: str
@@ -125,10 +216,42 @@ class SamplingRequest:
     # Opt-in NVIDIA CUDA Graph replay of RF velocity evaluations.
     rf_cuda_graph: bool = False
 
+    # Keep the v5 positional arguments above in their original order.
+    # v4 guides its single caption on the text and speaker interval.
+    caption: str | None = None
+    max_caption_len: int | None = None
+    cfg_scale_caption: float = 3.0
+    # Callers that split long texts can retry with a shorter input.
+    strict_duration_limit: bool = True
+    # WaveEx extrapolates between selected RF evaluations.
+    waveex: WaveExConfig | None = None
+
+    # --- speaker and caption conditions computed by the caller (no command-line option)
+    # Reuse a speaker condition in place of reference audio or an embedding
+    speaker_condition_override: SpeakerCondition | None = None
+    # Supply the encoded caption and its mask together in place of caption text
+    caption_state_override: torch.Tensor | None = None
+    caption_mask_override: torch.Tensor | None = None
+    caption_override_kind: Literal["voice", "style"] | None = None
+    # Capture the first candidate as a reference for subsequent requests
+    capture_generated_speaker_condition: bool = False
+
+    # --- reading and accent control (v4.1 checkpoints with RuntimeKey.reading_lora_adapter)
+    # Reading spans use character offsets in the original text
+    reading_spans: tuple[ReadingSpan, ...] | None = None
+    # None inherits the runtime tokenizer policy
+    use_rare_token_split: bool | None = None
+    # Optional readings for spans expanded to token boundaries
+    reading_extra_text_to_moras: ExtraTextToMorasFn | None = None
+    reading_extra_text_hl: ExtraTextHLFn | None = None
+
     @property
     def speaker_kind(self) -> str:
-        """Where the speaker condition comes from: ``"embed"`` (a Speaker Inversion
-        embedding), ``"reference"`` (reference audio) or ``"none"``."""
+        """Where the speaker condition comes from: ``"condition"`` (a precomputed
+        :class:`SpeakerCondition`), ``"embed"`` (a Speaker Inversion embedding),
+        ``"reference"`` (reference audio) or ``"none"``."""
+        if self.speaker_condition_override is not None:
+            return "condition"
         if self.ref_embed is not None:
             return "embed"
         if any((self.ref_wav, self.ref_wavs, self.ref_latent, self.ref_latents)):
@@ -163,6 +286,23 @@ class SamplingRequest:
             min_t_tag=float(self.cfg_min_t_tag),
         )
 
+    def v4_guidance(self) -> CfgGuidance:
+        """
+        v4 系のガイダンスの強度と適用区間を返す。
+        単一のキャプションには voice の条件を使う。
+        適用区間は本文・話者と共通で、`cfg_min_t` から `cfg_max_t` までとする。
+
+        Returns:
+            CfgGuidance: キャプションを voice の枠へ割り当て、スタイルを使わないガイダンス
+        """
+
+        return replace(
+            self.guidance(),
+            scale_voice=float(self.cfg_scale_caption),
+            min_t_voice=float(self.cfg_min_t),
+            scale_style=0.0,
+        )
+
     @property
     def separate_tag_scale(self) -> float | None:
         """The tag scale if tags need their own (tag-drop) branch, else None (see
@@ -189,6 +329,8 @@ class SamplingResult:
     total_to_decode: float
     used_seed: int
     messages: list[str]
+    # The first generated candidate, when requested as a speaker condition
+    speaker_condition: SpeakerCondition | None = None
 
 
 # ------------------------------------------------------------------------------- batching
@@ -222,7 +364,7 @@ def shared_tag_scale(requests: Sequence[SamplingRequest]) -> float | None:
 
 def batch_compatibility_key(
     req: SamplingRequest, *, plain_tag_scale: float | None = None
-) -> tuple | None:
+) -> tuple[Any, ...] | None:
     """Requests with equal keys can share one ``synthesize_batch`` call; None means the
     request must run alone.
 
@@ -270,10 +412,18 @@ def batch_compatibility_key(
         req.speaker_uncond_mode,
         req.t_schedule_mode,
         req.sway_coeff,
+        req.waveex,
         req.max_text_len,
         req.speaker_kind,
         req.voice_caption is not None and req.voice_caption.strip() != "",
         req.style_caption is not None and req.style_caption.strip() != "",
+        req.caption is not None and req.caption.strip() != "",
+        req.caption_state_override is not None,
+        req.caption_override_kind,
+        req.cfg_scale_caption,
+        req.max_caption_len,
+        req.use_rare_token_split,
+        bool(req.reading_spans),
     )
 
 
@@ -317,10 +467,12 @@ class RequestPlan:
     decode_mode: str
     # The new text, normalized; the transcript of a continuation is not part of it.
     normalized_text: str
-    # Token limits of the transcript and of the voice and style captions.
+    # Token limits of the transcript and of the voice and style captions (and of the caption
+    # of a v4.1 model).
     max_text_len: int
     max_voice_len: int
     max_style_len: int
+    max_caption_len: int
     guidance: CfgGuidance
     # Keyword arguments of rf.sample_euler_rf_cfg; unused for a MeanFlow model.
     rf_options: dict[str, Any]
@@ -333,6 +485,10 @@ class RequestPlan:
     history_latent: torch.Tensor | None = None
     target_frames: int = 0
     target_samples: int = 0
+    # Reading spans mapped to the normalized text
+    reading_spans: list[ReadingSpan] = field(default_factory=list)
+    # The duration predictor always sees the first pass, before reading overrides
+    duration_text_override: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def check_condition_inputs(req: SamplingRequest) -> None:
@@ -354,6 +510,125 @@ def check_condition_inputs(req: SamplingRequest) -> None:
         raise ValueError(
             "voice_caption cannot be combined with a speaker reference "
             "(reference audio or a Speaker Inversion embedding); choose one"
+        )
+    override = req.speaker_condition_override
+    if override is not None and (
+        override.state.ndim != 3
+        or override.mask.ndim != 2
+        or override.state.shape[0] != 1
+        or override.mask.shape != override.state.shape[:2]
+    ):
+        raise ValueError(
+            "speaker_condition_override must hold one row: state (1, tokens, dim) and mask "
+            f"(1, tokens), got state={tuple(override.state.shape)} "
+            f"mask={tuple(override.mask.shape)}."
+        )
+    caption_state, caption_mask = req.caption_state_override, req.caption_mask_override
+    if (caption_state is None) != (caption_mask is None):
+        raise ValueError("caption_state_override and caption_mask_override must be set together.")
+    if req.caption_override_kind is not None:
+        if req.caption_override_kind not in ("voice", "style"):
+            raise ValueError(
+                "caption_override_kind must be 'voice' or 'style', "
+                f"got {req.caption_override_kind!r}."
+            )
+        if caption_state is None:
+            raise ValueError(
+                "caption_override_kind requires caption_state_override and caption_mask_override."
+            )
+    if caption_state is not None and caption_mask is not None:
+        if (
+            caption_state.ndim != 3
+            or caption_mask.ndim != 2
+            or caption_state.shape[0] != 1
+            or caption_state.shape[1] < 1
+            or caption_mask.shape != caption_state.shape[:2]
+        ):
+            raise ValueError(
+                "caption_state_override and caption_mask_override must hold one row: state "
+                f"(1, tokens, dim) and mask (1, tokens), got state={tuple(caption_state.shape)} "
+                f"mask={tuple(caption_mask.shape)}."
+            )
+        if not caption_state.is_floating_point():
+            raise ValueError(
+                f"caption_state_override must be floating point, got {caption_state.dtype}."
+            )
+        if caption_mask.dtype != torch.bool:
+            raise ValueError(
+                f"caption_mask_override must have dtype torch.bool, got {caption_mask.dtype}."
+            )
+
+
+def resolve_caption_override_kind(
+    req: SamplingRequest, *, v4: bool
+) -> Literal["voice", "style"] | None:
+    """
+    `caption_state_override` が差し替えるキャプションの枠 (`voice` または `style`) を決める。
+
+    v4 系では単一のキャプションを `voice` に格納するため、None または `"voice"` を受け付ける。
+    v5 では `caption_override_kind` を省略すると、符号化時と同じく `"style"` を使う。
+    声質を差し替える場合は、符号化時の `kind` と合成時の `caption_override_kind` に
+    それぞれ `"voice"` を指定する。
+
+    Args:
+        req (SamplingRequest): 検証済みの要求
+        v4 (bool): v4.1 のモデルなら True
+
+    Returns:
+        Literal["voice", "style"] | None: 差し替え先の枠 (`caption_state_override` がなければ None)
+
+    Raises:
+        ValueError: モデル系列で無効な `caption_override_kind` が指定された場合
+    """
+
+    if req.caption_state_override is None:
+        return None
+    if v4:
+        if req.caption_override_kind not in (None, "voice"):
+            raise ValueError(
+                "v4.1 checkpoints have a single caption; caption_override_kind cannot be 'style'."
+            )
+        return "voice"
+    if req.caption_override_kind is not None:
+        return req.caption_override_kind
+    return "style"
+
+
+def check_model_family_inputs(req: SamplingRequest, *, v4: bool) -> None:
+    """
+    要求の条件が、モデルの系列 (v5 か v4.1) で使えるものかを検証する。
+
+    v4.1 のモデルは単一キャプション (`caption`) を参照音声と組み合わせて使え、
+    声質・スタイルのキャプションと継続生成を持たない。v5 のモデルは `caption` を持たず、
+    `voice_caption` / `style_caption` と `caption_state_override` を使う。
+
+    Args:
+        req (SamplingRequest): 検証する要求
+        v4 (bool): v4.1 のモデルなら True
+
+    Raises:
+        ValueError: モデルの系列で使えない条件が指定された場合
+    """
+
+    override_kind = resolve_caption_override_kind(req, v4=v4)
+    if v4:
+        if (req.voice_caption or "").strip() or (req.style_caption or "").strip():
+            raise ValueError(
+                "v4.1 checkpoints take one caption (caption / --caption), not voice_caption "
+                "or style_caption."
+            )
+        if req.continuation_wav or req.continuation_latent or (req.original_text or "").strip():
+            raise ValueError("v4.1 checkpoints do not support continuation.")
+        return
+    if (req.caption or "").strip():
+        raise ValueError(
+            "caption (--caption) is the single caption of v4.1 checkpoints; "
+            "v5 checkpoints take voice_caption and style_caption."
+        )
+    if override_kind == "voice" and req.uses_speaker:
+        raise ValueError(
+            "voice caption override cannot be combined with a speaker reference "
+            "(reference audio or a Speaker Inversion embedding); choose one."
         )
 
 
@@ -406,31 +681,64 @@ def resolve_decode_options(req: SamplingRequest) -> tuple[int, str]:
     return num_candidates, decode_mode
 
 
-def resolve_text(req: SamplingRequest) -> str:
-    """The normalized text of a request."""
-    normalized_text = normalize_text(str(req.text), preserve_tags=True)
+def normalize_request_text(text: str, *, v4: bool) -> str:
+    """
+    要求の本文を、モデルの系列の推論時の規則で正規化する。
+
+    v4 系では :func:`~irodori_tts.text_normalization.normalize_v4_text` を使う。
+    v5 の継続生成では、前の本文との区切りを保つために前後の空白を残す。
+    空白を取り除くのはトークン化の直前とする。
+
+    Args:
+        text (str): 正規化する本文
+        v4 (bool): v4.1 のモデルなら True
+
+    Returns:
+        str: 正規化した本文 (空になることもある)
+    """
+
+    if v4:
+        return normalize_v4_text(text).strip()
+    return normalize_text(text, preserve_tags=True)
+
+
+def resolve_text(req: SamplingRequest, *, v4: bool = False) -> str:
+    """The normalized text of a request (:func:`normalize_request_text`); an error if
+    nothing is left."""
+    normalized_text = normalize_request_text(str(req.text), v4=v4)
     if not normalized_text.strip():
         raise ValueError("text became empty after normalization.")
     return normalized_text
 
 
 def resolve_token_limits(
-    req: SamplingRequest, *, default_text: int, default_voice: int, default_style: int
-) -> tuple[int, int, int]:
-    """``(max_text_len, max_voice_len, max_style_len)`` of a request: its own limits, else
-    the given defaults."""
+    req: SamplingRequest,
+    *,
+    default_text: int,
+    default_voice: int,
+    default_style: int,
+    default_caption: int,
+) -> tuple[int, int, int, int]:
+    """``(max_text_len, max_voice_len, max_style_len, max_caption_len)`` of a request: its own
+    limits, else the given defaults (the limits the checkpoint was trained with).
+
+    A limit above the trained one raises :class:`~irodori_tts.limits.InputLimitExceededError`:
+    the model has never seen longer inputs, and nothing is truncated to fit."""
     limits = []
     for name, default in (
         ("max_text_len", default_text),
         ("max_voice_len", default_voice),
         ("max_style_len", default_style),
+        ("max_caption_len", default_caption),
     ):
         requested = getattr(req, name)
         limit = default if requested is None else int(requested)
         if limit <= 0:
             raise ValueError(f"{name} must be > 0, got {limit}")
+        if limit > default:
+            raise InputLimitExceededError(name=name, actual=limit, limit=default)
         limits.append(limit)
-    return tuple(limits)
+    return limits[0], limits[1], limits[2], limits[3]
 
 
 def resolve_noise_options(req: SamplingRequest) -> dict[str, float | None]:
@@ -488,14 +796,20 @@ def resolve_speaker_kv_options(
 
 
 def resolve_guidance(
-    req: SamplingRequest, *, is_meanflow: bool, uses_speaker: bool, num_steps: int
+    req: SamplingRequest,
+    *,
+    is_meanflow: bool,
+    uses_speaker: bool,
+    num_steps: int,
+    v4: bool = False,
 ) -> tuple[CfgGuidance, str, list[str]]:
     """``(guidance, guidance mode, notes)`` for a request on its own.
 
     Speaker guidance is switched off for a request without a speaker. A MeanFlow model was
-    distilled from guided targets and takes no guidance at inference.
+    distilled from guided targets and takes no guidance at inference. A v4.1 model guides
+    its caption in the voice slot (:meth:`SamplingRequest.v4_guidance`).
     """
-    guidance = req.guidance()
+    guidance = req.v4_guidance() if v4 else req.guidance()
     if is_meanflow:
         return (
             replace(guidance, scale_text=0.0, scale_speaker=0.0),

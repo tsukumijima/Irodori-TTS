@@ -14,6 +14,10 @@ A call goes through four steps (:meth:`InferenceRuntime.synthesize_batch`):
 
 Lengths are counted in three units: seconds of audio, codec latent frames
 (``codec.FRAMES_PER_SECOND`` per second) and audio samples (``hop_length`` per frame).
+
+The runtime serves v5 and v4.1 checkpoints. A v4.1 checkpoint takes one ``caption`` and no
+continuation, reads text normalized with the v4.1 rules, and can use the reading and accent
+control LoRA of :mod:`irodori_tts.reading_lora` (``RuntimeKey.reading_lora_adapter``).
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, Literal
 
 import torch
 
@@ -39,7 +44,7 @@ from .checkpoint import (
     meanflow_supports_voice_caption,
 )
 from .codec import FRAMES_PER_SECOND, DACVAECodec
-from .config import ModelConfig
+from .config import AnyModelConfig, V4ModelConfig
 from .dataset import pad_latents
 from .devices import (
     default_runtime_device,
@@ -54,9 +59,11 @@ from .devices import (
 )
 from .generation import generate_latents
 from .guidance import DEFAULT_TAG_SCALE
+from .limits import InputLimitExceededError
 from .lora import is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
 from .quantization import is_torchao_quantized_state_dict
+from .reading_lora import V4ScopedTextLoRAController
 from .reference import (
     ReferenceWavCache,
     load_continuation_latent,
@@ -65,13 +72,20 @@ from .reference import (
     reference_paths,
 )
 from .request import (
+    CaptionCondition,
+    InputLimits,
+    InputTokenCounts,
     RequestPlan,
     SamplingRequest,
     SamplingResult,
+    SpeakerCondition,
     batch_compatibility_key,
     check_batch_compatible,
     check_condition_inputs,
+    check_model_family_inputs,
     conditioning_text,
+    normalize_request_text,
+    resolve_caption_override_kind,
     resolve_decode_options,
     resolve_duration_bounds,
     resolve_guidance,
@@ -82,16 +96,34 @@ from .request import (
     resolve_token_limits,
     shared_tag_scale,
 )
-from .speaker_inversion import load_speaker_inversion_payload, speaker_inversion_batch_tensors
+from .rf import draw_initial_noise
+from .speaker_inversion import (
+    load_speaker_inversion_payload,
+    speaker_inversion_batch_tensors,
+    speaker_token_limit,
+)
+from .text_normalization import normalize_text_with_char_spans
 from .token_split import SPLIT_TOKENIZER_REPO
-from .tokenizer import PretrainedTextTokenizer, encode_strict, encode_text_conditions
+from .tokenizer import (
+    PretrainedTextTokenizer,
+    caption_input_text,
+    encode_strict,
+    encode_text_conditions,
+    encode_v4_text_conditions,
+)
 from .watermark import SilentCipherWatermarker
 
+
 __all__ = [
+    "CaptionCondition",
     "InferenceRuntime",
+    "InputLimitExceededError",
+    "InputLimits",
+    "InputTokenCounts",
     "RuntimeKey",
     "SamplingRequest",
     "SamplingResult",
+    "SpeakerCondition",
     "batch_compatibility_key",
     "clear_cached_runtime",
     "default_runtime_device",
@@ -124,15 +156,28 @@ class RuntimeKey:
     codec_deterministic_decode: bool = True
     # Encode reading text without rare long tokens (see token_split.py). The rule was tuned
     # on v4.1 Small and is not evaluated on v5 yet.
-    split_rare_tokens: bool = False
+    split_rare_tokens: bool | None = None
+
     low_vram: bool = False
     pin_memory: bool = True
 
+    # Initialize SilentCipher only when watermarking is requested
+    enable_watermark: bool = False
+    # Optional reading control adapter for the v4 text encoder
+    reading_lora_adapter: str | None = None
 
-def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
+
+def _right_pad_cat(tensors: Sequence[torch.Tensor | None]) -> torch.Tensor | None:
     """Right-pad along dim 1 with zeros (False for masks) and concatenate along dim 0."""
     if tensors[0] is None:
         return None
+    present: list[torch.Tensor] = []
+    for tensor in tensors:
+        # Overrides in one batch share the same condition tensors
+        if tensor is None:
+            raise ValueError("Every request of a batch must hold the same condition tensors.")
+        present.append(tensor)
+    tensors = present
     if tensors[0].ndim < 2:
         return torch.cat(tensors, dim=0)
     width = max(t.shape[1] for t in tensors)
@@ -165,14 +210,17 @@ class InferenceRuntime:
         self,
         *,
         key: RuntimeKey,
-        model_cfg: ModelConfig,
-        train_cfg: dict | None,
+        model_cfg: AnyModelConfig,
+        train_cfg: dict[str, Any] | None,
         model: TextToLatentRFDiT,
         tokenizer: PretrainedTextTokenizer,
         codec: DACVAECodec,
+        reading_lora: V4ScopedTextLoRAController | None = None,
     ) -> None:
         """``train_cfg`` is the ``train_config`` of ``checkpoint.load_checkpoint``; the
-        limits of requests default to its values (``checkpoint.InferenceDefaults``)."""
+        limits of requests default to its values (``checkpoint.InferenceDefaults``).
+        ``reading_lora`` is the reading and accent control LoRA attached to the text encoder
+        of a v4.1 model, if any."""
         self.key = key
         self.model_device = resolve_runtime_device(key.model_device)
         self.codec_device = resolve_runtime_device(key.codec_device)
@@ -182,15 +230,24 @@ class InferenceRuntime:
         # Captions always use the tokenizer as trained; reading text can avoid rare tokens.
         self.caption_tokenizer = tokenizer
         self.tokenizer = tokenizer
-        if key.split_rare_tokens:
-            if model_cfg.text_tokenizer_repo != SPLIT_TOKENIZER_REPO:
-                raise ValueError(
-                    "split_rare_tokens is only available for checkpoints that use the "
-                    f"{SPLIT_TOKENIZER_REPO} tokenizer (its thresholds are on that tokenizer's "
-                    f"score scale); this checkpoint uses {model_cfg.text_tokenizer_repo}."
-                )
-            self.tokenizer = tokenizer.with_rare_token_split()
+        # Requests can override rare-token splitting without changing the runtime
+        self._split_tokenizer: PretrainedTextTokenizer | None = None
+        if model_cfg.text_tokenizer_repo == SPLIT_TOKENIZER_REPO:
+            self._split_tokenizer = tokenizer.with_rare_token_split()
+        if key.split_rare_tokens or (
+            key.split_rare_tokens is None and self.is_v4 and self._split_tokenizer is not None
+        ):
+            self.tokenizer = self._require_split_tokenizer()
         self.codec = codec
+
+        self.defaults = InferenceDefaults.from_train_config(
+            train_cfg, v4=isinstance(model_cfg, V4ModelConfig)
+        )
+        self.reading_lora = reading_lora
+        self.watermarker = (
+            SilentCipherWatermarker(device=str(self.codec_device)) if key.enable_watermark else None
+        )
+
         self._host_parameters: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
         if key.low_vram:
             if self.model_device.type == "cuda":
@@ -204,8 +261,7 @@ class InferenceRuntime:
                     with torch.cuda.device(self.codec_device):
                         self._pin_for_upload(self.codec.model)
             self._release_cuda_cache()
-        self.defaults = InferenceDefaults.from_train_config(train_cfg)
-        self.watermarker = SilentCipherWatermarker(device=str(self.codec_device))
+
         self._infer_lock = threading.Lock()
         self._active_weights: str | None = None
         self._model_dtype = next(self.model.parameters()).dtype
@@ -249,6 +305,18 @@ class InferenceRuntime:
         model.eval()
         model_cfg = model.cfg
         tokenizer = load_tokenizer(key.checkpoint, model_cfg)
+        reading_lora = None
+        if key.reading_lora_adapter is not None:
+            # This adapter targets the shared text backbone of v4
+            if not model.is_v4:
+                raise ValueError(
+                    "reading_lora_adapter is available for v4.1 checkpoints only; the reading "
+                    "and accent control LoRA of irodori_tts.reading_lora was trained against the "
+                    "v4.1 text encoder."
+                )
+            reading_lora = V4ScopedTextLoRAController(
+                model, tokenizer, adapter_path=key.reading_lora_adapter
+            )
         codec = DACVAECodec.load(
             repo_id=key.codec_repo,
             device=str(codec_device),
@@ -268,6 +336,7 @@ class InferenceRuntime:
             model=model,
             tokenizer=tokenizer,
             codec=codec,
+            reading_lora=reading_lora,
         )
 
     def unload(self) -> None:
@@ -348,6 +417,150 @@ class InferenceRuntime:
         return self.model_cfg.flow_parameterization == "meanflow"
 
     @property
+    def is_v4(self) -> bool:
+        """Whether the model is a v4.1 model (one caption, no continuation)."""
+        return isinstance(self.model_cfg, V4ModelConfig)
+
+    @property
+    def max_speaker_tokens(self) -> int | None:
+        """
+        話者条件として受け付ける最大トークン数を返す。
+        学習時の参照音声の上限秒数から Speaker Encoder が作れる長さを上限とし、
+        それより長い Speaker Inversion 埋め込みは学習範囲外の入力として拒否する。
+
+        Returns:
+            int | None: 先頭の平均トークンを含む最大トークン数 (参照音声の上限がなければ None)
+        """
+
+        return speaker_token_limit(
+            ref_max_seconds=self.defaults.max_ref_seconds,
+            frames_per_second=float(self.codec.sample_rate)
+            / float(int(self.codec.model.hop_length)),
+            speaker_patch_size=int(self.model_cfg.speaker_patch_size),
+            complete_patches_only=self.is_v4,
+        )
+
+    @property
+    def input_limits(self) -> InputLimits:
+        """
+        チェックポイントに記録された入力の上限を返す。
+        合成時に `max_text_len` などを省略すると、この上限を使う。
+        上限を超える入力には :class:`InputLimitExceededError` を送出する。
+
+        Returns:
+            InputLimits: 本文・キャプション・話者条件のトークン上限と、1回の生成の最大秒数
+        """
+
+        return InputLimits(
+            max_text_tokens=int(self.defaults.max_text_len),
+            max_caption_tokens=int(self.defaults.max_caption_len) if self.is_v4 else 0,
+            max_voice_tokens=0 if self.is_v4 else int(self.defaults.max_voice_len),
+            max_style_tokens=0 if self.is_v4 else int(self.defaults.max_style_len),
+            max_speaker_tokens=self.max_speaker_tokens,
+            max_seconds=self._frames_to_seconds(self.defaults.max_clip_frames),
+        )
+
+    def count_input_tokens(
+        self,
+        text: str,
+        caption: str | None = None,
+        *,
+        voice_caption: str | None = None,
+        style_caption: str | None = None,
+        use_rare_token_split: bool | None = None,
+    ) -> InputTokenCounts:
+        """
+        合成と同じ正規化・トークン化の規則で、本文とキャプションのトークン数を数える。
+
+        v4 系の `caption` は接頭辞を付けずに数える。
+        v5 の `voice_caption` と `style_caption` は接頭辞の `"Voice: "` と `"Style: "` も数える。
+        上限を超えていても例外にせず、:attr:`input_limits` と比べられる数を返す。
+
+        Args:
+            text (str): 合成する本文 (継続生成の前の本文は含めない)
+            caption (str | None): v4.1 の単一キャプション
+            voice_caption (str | None): v5 の声質キャプション
+            style_caption (str | None): v5 のスタイルキャプション
+            use_rare_token_split (bool | None): 出現頻度の低い長いトークンを分割するか
+                None の場合はランタイムの設定に従う
+
+        Returns:
+            InputTokenCounts: 本文とキャプションのトークン数 (BOS 込み)
+
+        Raises:
+            ValueError: モデルの系列が持たないキャプションを指定した場合
+        """
+
+        check_model_family_inputs(
+            SamplingRequest(
+                text=text, caption=caption, voice_caption=voice_caption, style_caption=style_caption
+            ),
+            v4=self.is_v4,
+        )
+        normalized_text = normalize_request_text(str(text), v4=self.is_v4).strip()
+        text_tokens = self._text_tokenizer(use_rare_token_split).encode(normalized_text).numel()
+
+        def count_caption(caption_text: str | None, kind: str | None) -> int:
+            """
+            キャプションのトークン数を、合成と同じ入力文字列で数える。
+
+            Args:
+                caption_text (str | None): キャプション
+                kind (str | None): v5 のキャプションの種類。v4 系は None とし、接頭辞を付けない
+
+            Returns:
+                int: トークン数 (与えられなかったキャプションと空のキャプションは 0)
+            """
+
+            # Empty captions have no valid tokens at synthesis time
+            if caption_text is None or not caption_text.strip():
+                return 0
+            input_text = caption_text if kind is None else caption_input_text(kind, caption_text)
+            return self.caption_tokenizer.encode(input_text).numel()
+
+        return InputTokenCounts(
+            text_tokens=text_tokens,
+            caption_tokens=count_caption(caption, None),
+            voice_tokens=count_caption(voice_caption, "voice"),
+            style_tokens=count_caption(style_caption, "style"),
+        )
+
+    def _require_split_tokenizer(self) -> PretrainedTextTokenizer:
+        """
+        低頻度長トークンを分割する本文用トークナイザを返す。
+
+        Returns:
+            PretrainedTextTokenizer: 分割用のトークナイザ
+
+        Raises:
+            ValueError: チェックポイントが分割規則を調整したトークナイザを使っていない場合
+        """
+
+        if self._split_tokenizer is None:
+            raise ValueError(
+                "split_rare_tokens is only available for checkpoints that use the "
+                f"{SPLIT_TOKENIZER_REPO} tokenizer (its thresholds are on that tokenizer's "
+                f"score scale); this checkpoint uses {self.model_cfg.text_tokenizer_repo}."
+            )
+        return self._split_tokenizer
+
+    def _text_tokenizer(self, use_rare_token_split: bool | None) -> PretrainedTextTokenizer:
+        """
+        本文を符号化するトークナイザを返す。
+
+        Args:
+            use_rare_token_split (bool | None): 出現頻度の低い長いトークンを分割するか
+                None の場合はランタイムの設定に従う
+
+        Returns:
+            PretrainedTextTokenizer: 本文用のトークナイザ
+        """
+
+        if use_rare_token_split is None:
+            return self.tokenizer
+        return self._require_split_tokenizer() if use_rare_token_split else self.caption_tokenizer
+
+    @property
     def _hop_length(self) -> int:
         """Audio samples per latent frame."""
         return int(self.codec.model.hop_length)
@@ -379,7 +592,7 @@ class InferenceRuntime:
         messages: list[str],
         stage_timings: list[tuple[str, float]],
         log_fn: LogFn,
-    ) -> AbstractContextManager:
+    ) -> AbstractContextManager[Any]:
         """Make the model run with the adapter that ``req`` names, or without one.
 
         Adapters stay loaded once used, and a later request switches between them. The
@@ -402,7 +615,7 @@ class InferenceRuntime:
 
     def _without_lora_adapter(
         self, *, messages: list[str], log_fn: LogFn
-    ) -> AbstractContextManager:
+    ) -> AbstractContextManager[Any]:
         # Only a model that an adapter was loaded into has something to switch off.
         disable_adapter = getattr(self.model, "disable_adapter", None)
         if not callable(disable_adapter):
@@ -440,6 +653,126 @@ class InferenceRuntime:
         # Bring the weights of a newly loaded adapter to the model's device and dtype.
         self.model = move_module(self.model, device=self.model_device, dtype=self._model_dtype)
         self.model.eval()
+
+    # --------------------------------------------------------------- speaker conditions
+
+    def encode_speaker_condition(
+        self, req: SamplingRequest, *, log_fn: LogFn | None = None
+    ) -> SpeakerCondition:
+        """
+        参照音声または Speaker Inversion の埋め込みを話者条件に変換する。
+        結果を次の要求の `speaker_condition_override` に渡すと、参照音声の再処理を省ける。
+
+        Args:
+            req (SamplingRequest): 話者条件 (参照音声または `ref_embed`) を持つ要求
+            log_fn (LogFn | None): 処理メッセージの出力先
+
+        Returns:
+            SpeakerCondition: バッチ数1の話者状態と有効トークンマスク
+
+        Raises:
+            ValueError: 要求が参照音声か Speaker Inversion 埋め込みを持たない場合
+        """
+
+        if req.speaker_kind not in ("reference", "embed"):
+            raise ValueError(
+                "Speaker encoding requires ref_wav, ref_wavs, ref_latent, ref_latents, or ref_embed."
+            )
+        check_condition_inputs(req)
+        messages: list[str] = []
+        # Use the same adapter and lock as synthesis
+        with (
+            self._infer_lock,
+            self._offload_after_request() if self.key.low_vram else nullcontext(),
+            self._select_lora_adapter(
+                req, messages=messages, stage_timings=[], log_fn=lambda _msg: None
+            ),
+            torch.inference_mode(),
+        ):
+            state, mask = self._load_speaker_embedding_condition(
+                req=req, batch_size=1, messages=messages
+            )
+            if state is None or mask is None:
+                ref_latent, ref_mask = self._load_reference_latent(
+                    req=req, batch_size=1, messages=messages, uses_speaker=True
+                )
+                self._use_weights("model")
+                state, mask = self.model.encode_speaker_condition(ref_latent, ref_mask)
+        if log_fn is not None:
+            for msg in messages:
+                log_fn(msg)
+        return SpeakerCondition(state=state.detach(), mask=mask.detach())
+
+    def encode_caption_condition(
+        self, caption: str, *, kind: Literal["voice", "style"] | None = None
+    ) -> CaptionCondition:
+        """
+        ベースモデルでキャプションを符号化する。
+
+        合成時と同じトークナイザーとエンコーダーを使い、要求ごとの LoRA は適用しない。
+        状態とマスクを加工した場合は、合成時にそれぞれの値を
+        `caption_state_override` と `caption_mask_override` に指定する。
+
+        Args:
+            caption (str): キャプション文字列 (空文字列や空白のみはエラー)
+            kind (Literal["voice", "style"] | None): キャプションの種類
+                省略時は v4 系の単一キャプション、または v5 の `"style"` を使う
+
+        Returns:
+            CaptionCondition: バッチ数1のキャプションの状態と有効トークンマスク
+
+        Raises:
+            ValueError: モデルの系列で無効な `kind` が指定された場合、またはキャプションが空の場合
+            InputLimitExceededError: キャプションがチェックポイントのトークン上限を超えた場合
+        """
+
+        caption_text = str(caption)
+        # Empty captions are absent conditions
+        if not caption_text.strip():
+            raise ValueError("caption must not be empty.")
+        if self.is_v4:
+            if kind not in (None, "voice"):
+                raise ValueError(
+                    "v4.1 checkpoints have a single caption; kind must be None or 'voice', "
+                    f"got {kind!r}."
+                )
+            resolved_kind: Literal["voice", "style"] = "voice"
+            ids, mask = encode_strict(
+                self.caption_tokenizer,
+                [caption_text],
+                self.defaults.max_caption_len,
+                "caption",
+                pad_to_limit=True,
+            )
+        else:
+            if kind is None:
+                resolved_kind = "style"
+            elif kind in ("voice", "style"):
+                resolved_kind = kind
+            else:
+                raise ValueError(f"kind must be 'voice' or 'style', got {kind!r}.")
+            limit = (
+                self.defaults.max_voice_len
+                if resolved_kind == "voice"
+                else self.defaults.max_style_len
+            )
+            ids, mask = encode_strict(
+                self.caption_tokenizer,
+                [caption_input_text(resolved_kind, caption_text)],
+                limit,
+                resolved_kind,
+            )
+        # Caption overrides are encoded on the base model
+        with (
+            self._infer_lock,
+            self._offload_after_request() if self.key.low_vram else nullcontext(),
+            self._without_lora_adapter(messages=[], log_fn=lambda _msg: None),
+            torch.inference_mode(),
+        ):
+            ids, mask = ids.to(self.model_device), mask.to(self.model_device)
+            self._use_weights("model")
+            state = self.model.encode_caption(resolved_kind, ids, mask)
+        return CaptionCondition(state=state.detach(), mask=mask.detach())
 
     # ----------------------------------------------------------------------- synthesis
 
@@ -538,9 +871,13 @@ class InferenceRuntime:
     def _plan_request(self, req: SamplingRequest, *, log_fn: LogFn) -> RequestPlan:
         """Check ``req`` against this model and resolve everything it leaves open."""
         check_condition_inputs(req)
-        if (req.voice_caption or "").strip() and not meanflow_supports_voice_caption(
-            self.model_cfg, self.train_cfg
-        ):
+        check_model_family_inputs(req, v4=self.is_v4)
+        if req.reading_spans and self.reading_lora is None:
+            raise ValueError("reading_spans require RuntimeKey.reading_lora_adapter.")
+        override_kind = resolve_caption_override_kind(req, v4=self.is_v4)
+        if (
+            (req.voice_caption or "").strip() or override_kind == "voice"
+        ) and not meanflow_supports_voice_caption(self.model_cfg, self.train_cfg):
             raise ValueError(
                 "This MeanFlow model was distilled without voice captions; "
                 "use a speaker reference or no speaker condition"
@@ -553,17 +890,38 @@ class InferenceRuntime:
             req, clip_seconds=self._frames_to_seconds(self.defaults.max_clip_frames)
         )
         num_candidates, decode_mode = resolve_decode_options(req)
-        normalized_text = resolve_text(req)
-        max_text_len, max_voice_len, max_style_len = resolve_token_limits(
+        reading_spans = []
+        if req.reading_spans:
+            # Map source offsets through normalization and whitespace stripping
+            normalized_text, mapped_spans = normalize_text_with_char_spans(
+                str(req.text),
+                [(span.char_start, span.char_end) for span in req.reading_spans],
+                v4=self.is_v4,
+            )
+            if not normalized_text:
+                raise ValueError("text became empty after normalization.")
+            reading_spans = [
+                replace(span, char_start=mapped[0], char_end=mapped[1])
+                for span, mapped in zip(req.reading_spans, mapped_spans, strict=True)
+                if mapped is not None
+            ]
+        else:
+            normalized_text = resolve_text(req, v4=self.is_v4)
+        max_text_len, max_voice_len, max_style_len, max_caption_len = resolve_token_limits(
             req,
             default_text=self.defaults.max_text_len,
             default_voice=self.defaults.max_voice_len,
             default_style=self.defaults.max_style_len,
+            default_caption=self.defaults.max_caption_len,
         )
         noise_options = resolve_noise_options(req)
         speaker_kv_options, messages = resolve_speaker_kv_options(req, uses_speaker=uses_speaker)
         guidance, guidance_mode, guidance_messages = resolve_guidance(
-            req, is_meanflow=self.is_meanflow, uses_speaker=uses_speaker, num_steps=num_steps
+            req,
+            is_meanflow=self.is_meanflow,
+            uses_speaker=uses_speaker,
+            num_steps=num_steps,
+            v4=self.is_v4,
         )
         messages.extend(guidance_messages)
         for msg in guidance_messages:
@@ -593,6 +951,7 @@ class InferenceRuntime:
             max_text_len=max_text_len,
             max_voice_len=max_voice_len,
             max_style_len=max_style_len,
+            max_caption_len=max_caption_len,
             guidance=guidance,
             rf_options={
                 "cfg_guidance_mode": guidance_mode,
@@ -601,8 +960,10 @@ class InferenceRuntime:
                 **speaker_kv_options,
                 "t_schedule_mode": str(req.t_schedule_mode),
                 "sway_coeff": float(req.sway_coeff),
+                "waveex": req.waveex,
             },
             used_seed=used_seed,
+            reading_spans=reading_spans,
         )
 
     def _start_line(self, req: SamplingRequest, num_steps: int) -> str:
@@ -615,7 +976,7 @@ class InferenceRuntime:
             self.key.model_precision,
             self.key.codec_device,
             self.key.codec_precision,
-            self.watermarker.ready,
+            self.watermarker is not None and self.watermarker.ready,
             req.cfg_guidance_mode,
             req.seconds,
             num_steps,
@@ -642,8 +1003,10 @@ class InferenceRuntime:
             plan,
             speaker,
             elapsed_frames=elapsed_frames,
-            include_untagged_text=include_untagged_text,
+            include_untagged_text=include_untagged_text and not self.is_v4,
         )
+        if plan.reading_spans:
+            self._encode_reading_spans(plan, log_fn=log_fn)
         plan.target_frames, plan.target_samples = self._resolve_target_length(
             plan, new_text_ids, new_text_mask, log_fn=log_fn
         )
@@ -656,10 +1019,11 @@ class InferenceRuntime:
         only the new part is generated."""
         start = start_timer(self.model_device)
         text_ids, text_mask = encode_strict(
-            self.tokenizer,
+            self._text_tokenizer(plan.req.use_rare_token_split),
             [plan.normalized_text.strip()] * plan.num_candidates,
             plan.max_text_len,
             "text",
+            pad_to_limit=self.is_v4,
         )
         _record_stage([plan], "tokenize_text", elapsed_seconds(start, self.model_device), log_fn)
         return text_ids.to(self.model_device), text_mask.to(self.model_device)
@@ -670,9 +1034,20 @@ class InferenceRuntime:
         ``ref_mask``, fully masked without a speaker)."""
         start = start_timer(self.model_device, self.codec_device)
         first_new_message = len(plan.messages)
-        speaker_state, speaker_mask = self._load_speaker_embedding_condition(
-            req=plan.req, batch_size=plan.num_candidates, messages=plan.messages
-        )
+        override = plan.req.speaker_condition_override
+        if override is not None:
+            # Reuse the encoded condition across candidates
+            speaker_state = override.state.to(device=self.model_device, dtype=self._model_dtype)
+            speaker_mask = override.mask.to(device=self.model_device, dtype=torch.bool)
+            speaker_state = speaker_state.expand(plan.num_candidates, -1, -1)
+            speaker_mask = speaker_mask.expand(plan.num_candidates, -1)
+            plan.messages.append(
+                f"info: using precomputed speaker condition tokens={speaker_state.shape[1]}."
+            )
+        else:
+            speaker_state, speaker_mask = self._load_speaker_embedding_condition(
+                req=plan.req, batch_size=plan.num_candidates, messages=plan.messages
+            )
         ref_latent, ref_mask = None, None
         if speaker_state is None:
             ref_latent, ref_mask = self._load_reference_latent(
@@ -712,6 +1087,12 @@ class InferenceRuntime:
             device=self.model_device,
             dtype=self._model_dtype,
         )
+        # An embedding must fit the same window as an encoded reference
+        max_speaker_tokens = self.max_speaker_tokens
+        if max_speaker_tokens is not None and state.shape[1] > max_speaker_tokens:
+            raise InputLimitExceededError(
+                name="speaker_tokens", actual=int(state.shape[1]), limit=max_speaker_tokens
+            )
         messages.append(
             "info: using speaker inversion embedding "
             f"tokens={state.shape[1]} uncond_mode={req.speaker_uncond_mode}."
@@ -809,17 +1190,78 @@ class InferenceRuntime:
         starts."""
         req = plan.req
         rows = plan.num_candidates
-        batch = encode_text_conditions(
-            self.tokenizer,
-            [conditioning_text(req, plan.normalized_text)] * rows,
-            [req.voice_caption or ""] * rows,
-            [req.style_caption or ""] * rows,
-            max_text_len=plan.max_text_len,
-            max_voice_len=plan.max_voice_len,
-            max_style_len=plan.max_style_len,
-            caption_tokenizer=self.caption_tokenizer,
-            include_untagged_text=include_untagged_text and not self.is_meanflow,
-        )
+        override_kind = resolve_caption_override_kind(req, v4=self.is_v4)
+        caption_override_state: torch.Tensor | None = None
+        caption_override_mask: torch.Tensor | None = None
+        if override_kind is not None:
+            assert req.caption_state_override is not None and req.caption_mask_override is not None
+            caption_override_state = req.caption_state_override
+            caption_override_mask = req.caption_mask_override
+            if caption_override_state.shape[2] != self.model_cfg.caption_dim:
+                raise ValueError(
+                    f"caption_state_override dim {caption_override_state.shape[2]} does not match "
+                    f"model caption_dim {self.model_cfg.caption_dim}."
+                )
+            if self.is_v4:
+                override_limit = plan.max_caption_len
+                override_field = "caption"
+            elif override_kind == "voice":
+                override_limit = plan.max_voice_len
+                override_field = "voice"
+            else:
+                override_limit = plan.max_style_len
+                override_field = "style"
+            if caption_override_state.shape[1] > override_limit:
+                raise InputLimitExceededError(
+                    name=override_field,
+                    actual=int(caption_override_state.shape[1]),
+                    limit=override_limit,
+                )
+        if self.is_v4:
+            # The override already carries the encoded caption
+            caption_text = "" if override_kind is not None else (req.caption or "")
+            batch = encode_v4_text_conditions(
+                self._text_tokenizer(req.use_rare_token_split),
+                [conditioning_text(req, plan.normalized_text)] * rows,
+                [caption_text] * rows,
+                max_text_len=plan.max_text_len,
+                max_caption_len=plan.max_caption_len,
+                caption_tokenizer=self.caption_tokenizer,
+            )
+            if caption_override_state is not None and caption_override_mask is not None:
+                batch.update(
+                    voice_state_override=caption_override_state.expand(rows, -1, -1),
+                    voice_mask_override=caption_override_mask.bool().expand(rows, -1),
+                )
+        else:
+            voice_text = "" if override_kind == "voice" else (req.voice_caption or "")
+            style_text = "" if override_kind == "style" else (req.style_caption or "")
+            batch = encode_text_conditions(
+                self._text_tokenizer(req.use_rare_token_split),
+                [conditioning_text(req, plan.normalized_text)] * rows,
+                [voice_text] * rows,
+                [style_text] * rows,
+                max_text_len=plan.max_text_len,
+                max_voice_len=plan.max_voice_len,
+                max_style_len=plan.max_style_len,
+                caption_tokenizer=self.caption_tokenizer,
+                include_untagged_text=include_untagged_text and not self.is_meanflow,
+            )
+            if (
+                override_kind is not None
+                and caption_override_state is not None
+                and caption_override_mask is not None
+            ):
+                batch.update(
+                    {
+                        f"{override_kind}_state_override": caption_override_state.expand(
+                            rows, -1, -1
+                        ),
+                        f"{override_kind}_mask_override": caption_override_mask.bool().expand(
+                            rows, -1
+                        ),
+                    }
+                )
         if speaker["speaker_state"] is not None:
             # The embedding replaces the encoded reference, which stays a masked placeholder.
             batch.update(
@@ -839,6 +1281,58 @@ class InferenceRuntime:
             )
             for key, value in batch.items()
         }
+
+    def _encode_reading_spans(self, plan: RequestPlan, *, log_fn: LogFn) -> None:
+        """
+        読み・アクセント制御 LoRA で本文を2回符号化し、結果を条件バッチに格納する。
+        発話時間の予測には、読みを指定する前の1パス目の本文を使う。
+        音声生成には、読みの指定範囲だけを2パス目の状態で置き換えた本文を使う。
+
+        Args:
+            plan (RequestPlan): 読み指定スパンと条件バッチを持つ計画
+            log_fn (LogFn): 処理メッセージの出力先
+        """
+
+        assert self.reading_lora is not None and plan.condition_batch is not None
+        start = start_timer(self.model_device)
+        req = plan.req
+        # An omitted request option inherits the runtime setting
+        use_rare_token_split = (
+            (self.key.split_rare_tokens if self.key.split_rare_tokens is not None else self.is_v4)
+            if req.use_rare_token_split is None
+            else req.use_rare_token_split
+        )
+        self._use_weights("model")
+        two_pass = self.reading_lora.encode_two_pass_spliced(
+            plan.normalized_text,
+            plan.reading_spans,
+            max_length=plan.max_text_len,
+            pad_to_length=plan.max_text_len,
+            use_rare_token_split=use_rare_token_split,
+            extra_text_to_moras=req.reading_extra_text_to_moras,
+            extra_text_hl=req.reading_extra_text_hl,
+            device=self.model_device,
+        )
+        rows = plan.num_candidates
+
+        def expand(state: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            # Encode once for all candidates
+            return (
+                state.to(device=self.model_device, dtype=self._model_dtype).expand(rows, -1, -1),
+                mask.to(device=self.model_device, dtype=torch.bool).expand(rows, -1),
+            )
+
+        spliced_state, spliced_mask = expand(two_pass.spliced_state, two_pass.spliced_mask)
+        plan.condition_batch["text_state_override"] = spliced_state
+        plan.condition_batch["text_mask_override"] = spliced_mask
+        plan.duration_text_override = expand(two_pass.plain_state, two_pass.plain_mask)
+        _record_stage(
+            [plan],
+            "encode_reading_spans",
+            elapsed_seconds(start, self.model_device),
+            log_fn,
+            detail=f" (applied_spans={len(two_pass.applied_spans)})",
+        )
 
     def _resolve_target_length(
         self,
@@ -899,12 +1393,24 @@ class InferenceRuntime:
             "text_ids": new_text_ids,
             "text_mask": new_text_mask,
         }
+
+        # The duration predictor uses the original text without reading overrides
+        duration_batch.pop("text_state_override", None)
+        duration_batch.pop("text_mask_override", None)
+        if plan.duration_text_override is not None:
+            duration_batch["text_state_override"] = plan.duration_text_override[0]
+            duration_batch["text_mask_override"] = plan.duration_text_override[1]
         self._use_weights("model")
         log_frames = self.model.duration_from_batch(duration_batch)
         predicted_frames = torch.expm1(log_frames).float().mean().item()
         min_frames = max(1, math.ceil(plan.min_seconds * self.codec.sample_rate / hop_length))
         max_frames = math.inf if max_samples is None else max(1, max_samples // hop_length)
-        target_frames = int(round(predicted_frames * plan.duration_scale))
+        target_frames = round(predicted_frames * plan.duration_scale)
+        # Callers may split the text and retry when the prediction exceeds the window
+        if plan.req.strict_duration_limit and target_frames > max_frames:
+            raise InputLimitExceededError(
+                name="duration_frames", actual=target_frames, limit=int(max_frames)
+            )
         target_frames = max(min_frames, min(max_frames, target_frames))
         target_samples = int(target_frames * hop_length)
         # The minimum and maximum can fall inside the same codec frame.
@@ -943,11 +1449,35 @@ class InferenceRuntime:
             first.guidance, scale_tag=DEFAULT_TAG_SCALE if tag_scale is None else tag_scale
         )
         start = start_timer(self.model_device)
+        condition_batches: list[dict[str, torch.Tensor]] = []
+        for plan in plans:
+            # Each prepared request has its own conditioning batch
+            if plan.condition_batch is None:
+                raise RuntimeError("The request has no condition batch.")
+            condition_batches.append(plan.condition_batch)
         batch = {
-            key: _right_pad_cat([plan.condition_batch[key] for plan in plans])
-            for key in first.condition_batch
+            key: _right_pad_cat([condition_batch[key] for condition_batch in condition_batches])
+            for key in condition_batches[0]
         }
         self._use_weights("model")
+        rf_options = first.rf_options
+        if (
+            self.is_v4
+            and any(plan.num_candidates > 1 for plan in plans)
+            and first.req.speaker_uncond_mode.strip().lower() != "noise"
+        ):
+            # v4 draws all candidates of a request at once, before padding the batch.
+            # In noise mode the RF sampler already makes that draw for the sole request.
+            noise = [
+                draw_initial_noise(
+                    plan.used_seed,
+                    (plan.num_candidates, plan.target_frames, self.model_cfg.latent_dim),
+                    device=self.model_device,
+                    dtype=self._model_dtype,
+                )[0]
+                for plan in plans
+            ]
+            rf_options = {**rf_options, "initial_noise": _right_pad_cat(noise)}
         latents = generate_latents(
             self.model,
             batch,
@@ -963,7 +1493,7 @@ class InferenceRuntime:
             use_context_kv_cache=first.req.context_kv_cache,
             guidance=guidance,
             speaker_uncond_mode=first.req.speaker_uncond_mode,
-            rf_options=first.rf_options,
+            rf_options=rf_options,
             step_callback=step_callback,
         )
         stage = "sample_meanflow" if self.is_meanflow else "sample_rf"
@@ -977,6 +1507,24 @@ class InferenceRuntime:
     ) -> SamplingResult:
         """Turn the generated latents of a plan, (candidates, frames, latent_dim), into its
         result. ``started`` is the ``start_timer`` value of the whole call."""
+        speaker_condition = None
+        if plan.req.capture_generated_speaker_condition:
+            # Exclude padding from the reference for the next request
+            start = start_timer(self.model_device)
+            generated = latents[:1, : plan.target_frames]
+            self._use_weights("model")
+            state, mask = self.model.encode_speaker_condition(
+                generated,
+                torch.ones(generated.shape[:2], dtype=torch.bool, device=generated.device),
+            )
+            speaker_condition = SpeakerCondition(state=state.detach(), mask=mask.detach())
+            _record_stage(
+                [plan],
+                "capture_speaker_condition",
+                elapsed_seconds(start, self.model_device),
+                log_fn,
+            )
+
         start = start_timer(self.model_device, self.codec_device)
         self._use_weights("codec")
         audios = self._decode_candidates(plan, latents[:, : plan.target_frames])
@@ -988,7 +1536,9 @@ class InferenceRuntime:
             detail=f" ({plan.decode_mode})",
         )
 
-        if self.watermarker.ready:
+        if self.watermarker is None:
+            pass
+        elif self.watermarker.ready:
             self._use_weights(None)
             start = start_timer(self.codec_device)
             audios = self.watermarker.encode_batch(audios, sample_rate=int(self.codec.sample_rate))
@@ -1013,6 +1563,7 @@ class InferenceRuntime:
             total_to_decode=total_to_decode,
             used_seed=plan.used_seed,
             messages=plan.messages,
+            speaker_condition=speaker_condition,
         )
 
     def _decode_candidates(self, plan: RequestPlan, latents: torch.Tensor) -> list[torch.Tensor]:
@@ -1029,7 +1580,7 @@ class InferenceRuntime:
     def _decode(self, plan: RequestPlan, latents: torch.Tensor) -> torch.Tensor:
         """Decode latents (B, frames, latent_dim) to audio (B, 1, samples) on the CPU."""
         history = plan.history_latent
-        if len(history) == 0:
+        if history is None or len(history) == 0:
             return self.codec.decode_latent(latents).cpu()
         # Decode a continuation with one second of its history as left context,
         # then drop that context from the output.

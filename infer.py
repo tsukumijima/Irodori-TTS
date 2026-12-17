@@ -4,7 +4,8 @@
 Every option is named after the field it sets: ``--cfg-scale-text`` sets
 ``SamplingRequest.cfg_scale_text``, ``--model-precision`` sets ``RuntimeKey.model_precision``.
 The runtime key and the request are built from the parsed options by field name, so adding
-an option for a field takes one ``add_argument`` call and nothing else.
+an option for a field takes one ``add_argument`` call and nothing else. The ``--waveex*``
+options are the exception: they build the one ``SamplingRequest.waveex`` setting.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import argparse
 import math
 from dataclasses import MISSING, fields
 from pathlib import Path
+from typing import Any
 
 from irodori_tts.inference_runtime import (
     InferenceRuntime,
@@ -22,12 +24,46 @@ from irodori_tts.inference_runtime import (
     download_hf_checkpoint,
     save_wav,
 )
+from irodori_tts.request import DEFAULT_RF_STEPS
+from irodori_tts.waveex import WaveExConfig, available_wavelets, parse_ode_step_indices
 
+
+# WaveEx options form a single request field.
+WAVEEX_OPTIONS = {
+    "waveex_enabled",
+    "waveex_ode_steps",
+    "waveex_wavelet",
+    "waveex_taylor_order",
+    "waveex_history_size",
+    "waveex_high_freq_mode",
+}
 # Options of this script itself; they are not fields of the runtime key or the request.
 # (``--checkpoint`` is resolved to the path that becomes ``RuntimeKey.checkpoint``.)
-CLI_ONLY_OPTIONS = {"checkpoint", "hf_checkpoint", "output_wav", "show_timings", "predict_seconds"}
-# Request fields that have no option.
-FIELDS_WITHOUT_OPTION = {"min_seconds"}
+CLI_ONLY_OPTIONS = {
+    "checkpoint",
+    "hf_checkpoint",
+    "output_wav",
+    "show_timings",
+    "predict_seconds",
+    *WAVEEX_OPTIONS,
+}
+# Request fields that have no option: values that a caller computes in Python (speaker
+# and caption conditions, reading spans and their callbacks), and the WaveEx setting built
+# from the --waveex* options.
+FIELDS_WITHOUT_OPTION = {
+    "min_seconds",
+    "speaker_condition_override",
+    "caption_state_override",
+    "caption_mask_override",
+    "caption_override_kind",
+    "capture_generated_speaker_condition",
+    "reading_spans",
+    "use_rare_token_split",
+    "reading_extra_text_to_moras",
+    "reading_extra_text_hl",
+    "waveex",
+}
+
 
 _FIELD_DEFAULTS = {
     field.name: field.default
@@ -153,7 +189,20 @@ def build_parser() -> argparse.ArgumentParser:
             "Encode the text without rare long tokens of the modernbert-ja-310m tokenizer, "
             "which the model can misread; captions and annotation tags are unaffected. "
             "The rule was tuned by listening tests on v4.1 Small and is not yet evaluated "
-            "on v5 (default: disabled; an error for checkpoints with another tokenizer)."
+            "on v5 (enabled by default for v4 only)."
+        ),
+    )
+    _add_flag(
+        runtime,
+        "enable_watermark",
+        help="Embed the SilentCipher watermark into the generated audio (default: disabled).",
+    )
+    _add(
+        runtime,
+        "reading_lora_adapter",
+        help=(
+            "Reading and accent control LoRA (adapter.safetensors) for the text encoder of a "
+            "v4.1 checkpoint."
         ),
     )
 
@@ -167,6 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add(text, "style_caption")
     _add(
         text,
+        "caption",
+        help="The single caption of a v4.1 checkpoint (voice and delivery description).",
+    )
+    _add(
+        text,
         "max_text_len",
         type=int,
         help=(
@@ -176,6 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add(text, "max_voice_len", type=int)
     _add(text, "max_style_len", type=int)
+    _add(text, "max_caption_len", type=int, help="Token limit of the caption of a v4.1 checkpoint.")
     _add(
         text,
         "lora_adapter",
@@ -274,6 +329,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help="Scale predicted duration when --seconds is omitted (>1 longer, <1 shorter).",
     )
+    _add_flag(
+        length,
+        "strict_duration_limit",
+        help=(
+            "Fail when the predicted duration exceeds --max-seconds instead of cutting the "
+            "speech short (default: enabled)."
+        ),
+    )
 
     sampling = parser.add_argument_group("sampling")
     _add(
@@ -333,6 +396,57 @@ def build_parser() -> argparse.ArgumentParser:
             "Set together with --rescale-k. Default: disabled."
         ),
     )
+    sampling.add_argument(
+        "--waveex",
+        dest="waveex_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable WaveEx wavelet-guided extrapolation acceleration (Liu et al., AAAI 2026) "
+            "for RF checkpoints. Default: disabled."
+        ),
+    )
+    sampling.add_argument(
+        "--waveex-ode-steps",
+        default=None,
+        help=(
+            "Comma-separated step indices where the model is evaluated normally; the other "
+            "steps are predicted by wavelet-guided extrapolation. Step 0 is always added. Use "
+            "'auto', or omit this option, to rescale the calibrated default (0,1,2,5,10,20 at "
+            "40 steps) to --num-steps."
+        ),
+    )
+    sampling.add_argument(
+        "--waveex-wavelet",
+        choices=available_wavelets(),
+        default="haar",
+        help=(
+            "Wavelet basis of the multi-scale decomposition. Longer wavelets such as sym6 "
+            "need a larger --waveex-history-size. Default: haar."
+        ),
+    )
+    sampling.add_argument(
+        "--waveex-taylor-order",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="Order of the Taylor extrapolation in each band. Default: 1 (paper).",
+    )
+    sampling.add_argument(
+        "--waveex-history-size",
+        type=int,
+        default=2,
+        help=(
+            "Past latents kept for the extrapolation. Default: 2 (direct Taylor extrapolation "
+            "on the latents); 4 or more engages the wavelet decomposition."
+        ),
+    )
+    sampling.add_argument(
+        "--waveex-high-freq-mode",
+        choices=["extrapolate", "freeze", "zero"],
+        default="extrapolate",
+        help="How the high-frequency band is reconstructed.",
+    )
     _add_flag(
         sampling,
         "context_kv_cache",
@@ -363,6 +477,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add(guidance, "cfg_scale_speaker", type=float)
     _add(guidance, "cfg_scale_voice", type=float)
     _add(guidance, "cfg_scale_style", type=float)
+    _add(
+        guidance,
+        "cfg_scale_caption",
+        type=float,
+        help="RF guidance of the caption of a v4.1 checkpoint (interval: --cfg-min-t).",
+    )
     _add(
         guidance,
         "cfg_scale_tag",
@@ -450,7 +570,7 @@ def unmapped_names(args: argparse.Namespace) -> set[str]:
     return stray | unset | (key_fields & request_fields)
 
 
-def _fields_from_args(cls, args: argparse.Namespace) -> dict:
+def _fields_from_args(cls, args: argparse.Namespace) -> dict[str, Any]:
     """The parsed options that are fields of the dataclass ``cls``."""
     return {
         field.name: getattr(args, field.name) for field in fields(cls) if hasattr(args, field.name)
@@ -477,6 +597,49 @@ def _resolve_checkpoint_path(args: argparse.Namespace) -> str:
     return str(checkpoint_path)
 
 
+def _build_waveex_config(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> WaveExConfig | None:
+    """
+    `--waveex*` のオプションから WaveEx の設定を組み立てる。
+    WaveEx が無効なのに既定以外の値が指定されたオプションは、効果がないことを知らせる。
+
+    Args:
+        args (argparse.Namespace): 解析済みのオプション
+        parser (argparse.ArgumentParser): 不正な値を報告するパーサー
+
+    Returns:
+        WaveExConfig | None: WaveEx が有効なら設定、無効なら None
+    """
+
+    if not args.waveex_enabled:
+        overrides = {
+            "--waveex-ode-steps": args.waveex_ode_steps not in {None, "auto"},
+            "--waveex-wavelet": args.waveex_wavelet != "haar",
+            "--waveex-taylor-order": args.waveex_taylor_order != 1,
+            "--waveex-history-size": args.waveex_history_size != 2,
+            "--waveex-high-freq-mode": args.waveex_high_freq_mode != "extrapolate",
+        }
+        for option, overridden in overrides.items():
+            if overridden:
+                print(f"warning: {option} is ignored because WaveEx is disabled.")
+        return None
+    try:
+        return WaveExConfig(
+            enabled=True,
+            ode_step_indices=parse_ode_step_indices(
+                args.waveex_ode_steps,
+                num_steps=DEFAULT_RF_STEPS if args.num_steps is None else int(args.num_steps),
+            ),
+            wavelet=str(args.waveex_wavelet),
+            taylor_order=int(args.waveex_taylor_order),
+            history_size=int(args.waveex_history_size),
+            high_freq_mode=str(args.waveex_high_freq_mode),
+        )
+    except ValueError as ex:
+        parser.error(str(ex))
+
+
 def _print_timings(timings: list[tuple[str, float]], total_to_decode: float) -> None:
     print("[timing] ---- post-model-load to decode ----")
     for name, sec in timings:
@@ -485,10 +648,12 @@ def _print_timings(timings: list[tuple[str, float]], total_to_decode: float) -> 
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
     if args.speaker_kv_scale is None:
         # The threshold belongs to the scaling; without it the request leaves it unset.
         args.speaker_kv_min_t = None
+    waveex = _build_waveex_config(args, parser)
 
     key = RuntimeKey(
         **{**_fields_from_args(RuntimeKey, args), "checkpoint": _resolve_checkpoint_path(args)}
@@ -501,7 +666,7 @@ def main() -> None:
         print(f"Predicted: {seconds:.2f} s")
         return
     result = runtime.synthesize(
-        SamplingRequest(**_fields_from_args(SamplingRequest, args)), log_fn=None
+        SamplingRequest(**_fields_from_args(SamplingRequest, args), waveex=waveex), log_fn=None
     )
 
     print(f"[seed] used_seed: {result.used_seed}")

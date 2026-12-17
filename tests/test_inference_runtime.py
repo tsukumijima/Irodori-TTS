@@ -22,10 +22,15 @@ from irodori_tts.inference_runtime import (
     SamplingRequest,
     batch_compatibility_key,
 )
+from irodori_tts.limits import InputLimitExceededError
 from irodori_tts.quantization import quantize_model
-from irodori_tts.reference import ReferenceWavCache
-from irodori_tts.request import check_condition_inputs, resolve_token_limits
-from tests.support import tiny_model
+from irodori_tts.reference import ReferenceWavCache, reference_paths
+from irodori_tts.request import (
+    check_condition_inputs,
+    normalize_request_text,
+    resolve_token_limits,
+)
+from tests.support import make_nonzero, tiny_model
 
 
 class RuntimeTests(unittest.TestCase):
@@ -37,6 +42,12 @@ class RuntimeTests(unittest.TestCase):
         key = RuntimeKey(checkpoint="unused", model_device="cpu", low_vram=True)
         with self.assertRaisesRegex(ValueError, "low_vram.*CUDA"):
             InferenceRuntime.from_key(key)
+
+    def test_v5_positional_reference_conditions_the_speaker(self):
+        request = SamplingRequest("hello", None, None, "speaker.wav")
+        check_condition_inputs(request)
+        self.assertTrue(request.uses_speaker)
+        self.assertEqual(reference_paths(request), (["speaker.wav"], []))
 
     def test_cached_reference_does_not_activate_codec_weights(self):
         cache = ReferenceWavCache()
@@ -302,17 +313,31 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(runtime.predict_seconds(req), 1.0)
                 self.assertEqual(use_weights.call_args_list, [call("model"), call(None)])
             self.assertEqual(runtime.predict_seconds(replace(req, duration_scale=1.2)), 1.2)
-            self.assertEqual(runtime.predict_seconds(replace(req, max_seconds=0.5)), 0.5)
+            limited = replace(req, max_seconds=0.5)
+            with self.assertRaises(InputLimitExceededError):
+                runtime.predict_seconds(limited)
+            self.assertEqual(
+                runtime.predict_seconds(replace(limited, strict_duration_limit=False)), 0.5
+            )
             self.assertEqual(runtime.predict_seconds(replace(req, seconds=0.6)), 0.6)
             self.assertIn("new words", runtime.tokenizer.seen)
             self.assertIn("old words new words", runtime.tokenizer.seen)
             self.assertTrue(torch.isfinite(result.audio).all())
             for seconds in (None, 2.0):
                 capped = runtime.synthesize(
-                    replace(req, seconds=seconds, max_seconds=0.5, trim_tail=False)
+                    replace(
+                        req,
+                        seconds=seconds,
+                        max_seconds=0.5,
+                        trim_tail=False,
+                        strict_duration_limit=False,
+                    )
                 )
                 # The 0.5-second limit falls halfway through a codec frame.
                 self.assertEqual(capped.audio.shape, (1, 25))
+            # By default a predicted length above the limit is an error, not cut speech.
+            with self.assertRaises(InputLimitExceededError):
+                runtime.synthesize(replace(req, max_seconds=0.5, trim_tail=False))
             # Generation is one pass: the limit is the training clip length
             # (200 frames of 2 samples at 50 Hz), and a larger request cannot raise it.
             plan = runtime._plan_request(replace(req, seconds=31), log_fn=lambda _: None)
@@ -519,11 +544,23 @@ class RequestValidationTests(unittest.TestCase):
             check_condition_inputs(SamplingRequest(text="a", max_ref_seconds=value))
 
     def test_token_limits_default_to_the_checkpoint_and_must_be_positive(self):
-        defaults = {"default_text": 10, "default_voice": 20, "default_style": 30}
-        self.assertEqual(resolve_token_limits(SamplingRequest(text="a"), **defaults), (10, 20, 30))
-        request = SamplingRequest(text="a", max_text_len=1, max_voice_len=2, max_style_len=3)
-        self.assertEqual(resolve_token_limits(request, **defaults), (1, 2, 3))
-        for name in ("max_text_len", "max_voice_len", "max_style_len"):
+        defaults = {
+            "default_text": 10,
+            "default_voice": 20,
+            "default_style": 30,
+            "default_caption": 40,
+        }
+        self.assertEqual(
+            resolve_token_limits(SamplingRequest(text="a"), **defaults), (10, 20, 30, 40)
+        )
+        request = SamplingRequest(
+            text="a", max_text_len=1, max_voice_len=2, max_style_len=3, max_caption_len=4
+        )
+        self.assertEqual(resolve_token_limits(request, **defaults), (1, 2, 3, 4))
+        # A limit above the trained one is refused rather than raised past training.
+        with self.assertRaises(InputLimitExceededError):
+            resolve_token_limits(SamplingRequest(text="a", max_text_len=11), **defaults)
+        for name in ("max_text_len", "max_voice_len", "max_style_len", "max_caption_len"):
             for value in (0, -1):
                 with (
                     self.subTest(name=name, value=value),
@@ -541,3 +578,166 @@ class RequestValidationTests(unittest.TestCase):
         adapter = SamplingRequest(text="a", lora_adapter=" adapters/a ")
         self.assertEqual(adapter.lora_adapter_dir, "adapters/a")
         self.assertNotEqual(batch_compatibility_key(adapter), base)
+
+
+class InputApiTests(unittest.TestCase):
+    """Input limits, token counts and caption conditions of a v5 runtime."""
+
+    def runtime(self):
+        class Tokens:
+            pad_token_id = 0
+
+            def __init__(self):
+                self.seen = []
+
+            def encode(self, text):
+                self.seen.append(text)
+                return torch.ones(len(text.split()) + 1, dtype=torch.long)
+
+        model = tiny_model().eval()
+        return InferenceRuntime(
+            key=RuntimeKey(checkpoint="unused", model_device="cpu"),
+            model_cfg=model.cfg,
+            train_cfg={
+                "max_text_len": 50,
+                "max_voice_len": 20,
+                "max_style_len": 30,
+                "sampling": {"max_clip_frames": 200, "max_prefix_frames": 7},
+            },
+            model=model,
+            tokenizer=Tokens(),
+            codec=SimpleNamespace(
+                sample_rate=50,
+                model=SimpleNamespace(hop_length=2),
+                decode_latent=lambda z: z[:, :, :1].transpose(1, 2).repeat_interleave(2, -1),
+            ),
+        )
+
+    def test_v5_limits_hold_the_voice_and_style_captions_only(self):
+        runtime = self.runtime()
+        limits = runtime.input_limits
+        self.assertEqual(
+            (
+                limits.max_text_tokens,
+                limits.max_caption_tokens,
+                limits.max_voice_tokens,
+                limits.max_style_tokens,
+            ),
+            (50, 0, 20, 30),
+        )
+        self.assertEqual(limits.max_speaker_tokens, runtime.max_speaker_tokens)
+        self.assertEqual(limits.max_seconds, 200 * 2 / 50)
+
+    def test_v5_token_counts_use_the_synthesis_normalization_and_caption_prefixes(self):
+        runtime = self.runtime()
+        text = "  hello   world [laugh] "
+        counts = runtime.count_input_tokens(text, voice_caption="low voice", style_caption=" ")
+        normalized = normalize_request_text(text, v4=False).strip()
+        self.assertEqual(runtime.tokenizer.seen, [normalized, "Voice: low voice"])
+        self.assertEqual(counts.text_tokens, len(normalized.split()) + 1)
+        # A blank caption is masked in synthesis and counts as none.
+        self.assertEqual(
+            (counts.caption_tokens, counts.voice_tokens, counts.style_tokens), (0, 4, 0)
+        )
+        self.assertEqual(runtime.count_input_tokens("a", style_caption="calm").style_tokens, 3)
+
+    def test_v5_rejects_the_single_caption_and_supports_v5_caption_overrides(self):
+        runtime = self.runtime()
+        with self.assertRaisesRegex(ValueError, "single caption of v4.1"):
+            runtime.count_input_tokens("a", "low voice")
+        with self.assertRaisesRegex(ValueError, "single caption of v4.1"):
+            runtime.synthesize(
+                SamplingRequest(text="a", caption="low voice", seconds=1), log_fn=None
+            )
+
+        # The initial output projection is zero, so every caption would sound the same.
+        make_nonzero(runtime.model)
+        without_caption = runtime.synthesize(SamplingRequest(text="a", seconds=1, seed=7))
+        style_cond = runtime.encode_caption_condition("calm tone")
+        voice_cond = runtime.encode_caption_condition("low voice", kind="voice")
+        # Both APIs default to the style slot, even without a reference.
+        from_style_text = runtime.synthesize(
+            SamplingRequest(text="a", style_caption="calm tone", seconds=1, seed=7), log_fn=None
+        )
+        from_default_override = runtime.synthesize(
+            SamplingRequest(
+                text="a",
+                caption_state_override=style_cond.state,
+                caption_mask_override=style_cond.mask,
+                seconds=1,
+                seed=7,
+            ),
+            log_fn=None,
+        )
+        torch.testing.assert_close(from_default_override.audio, from_style_text.audio)
+        self.assertFalse(torch.equal(from_default_override.audio, without_caption.audio))
+        from_text = runtime.synthesize(
+            SamplingRequest(text="a", voice_caption="low voice", seconds=1, seed=7), log_fn=None
+        )
+        from_override = runtime.synthesize(
+            SamplingRequest(
+                text="a",
+                caption_state_override=voice_cond.state,
+                caption_mask_override=voice_cond.mask,
+                caption_override_kind="voice",
+                seconds=1,
+                seed=7,
+            ),
+            log_fn=None,
+        )
+        torch.testing.assert_close(from_override.audio, from_text.audio)
+        self.assertFalse(torch.equal(from_override.audio, without_caption.audio))
+
+        # Only the override counts toward the limit, even if the unused caption is longer.
+        style_override = runtime.synthesize(
+            SamplingRequest(
+                text="a",
+                style_caption="too many tokens in unused string",
+                caption_state_override=style_cond.state,
+                caption_mask_override=style_cond.mask,
+                caption_override_kind="style",
+                max_style_len=style_cond.state.shape[1],
+                seconds=1,
+                seed=7,
+            ),
+            log_fn=None,
+        )
+        self.assertGreater(style_override.audio.numel(), 0)
+
+        with self.assertRaises(InputLimitExceededError):
+            runtime.synthesize(
+                SamplingRequest(
+                    text="a",
+                    caption_state_override=style_cond.state,
+                    caption_mask_override=style_cond.mask,
+                    caption_override_kind="style",
+                    max_style_len=max(1, style_cond.state.shape[1] - 1),
+                    seconds=1,
+                ),
+                log_fn=None,
+            )
+
+    def test_v5_blank_caption_matches_count_input_tokens_under_tight_limit(self):
+        runtime = self.runtime()
+        counts = runtime.count_input_tokens("a")
+        self.assertEqual((counts.voice_tokens, counts.style_tokens), (0, 0))
+        # Empty captions need no space for a prefix.
+        result = runtime.synthesize(
+            SamplingRequest(text="a", max_voice_len=1, max_style_len=1, seconds=1, seed=3),
+            log_fn=None,
+        )
+        self.assertGreater(result.audio.numel(), 0)
+
+    def test_caption_override_is_part_of_the_batch_key(self):
+        plain = SamplingRequest(text="a", caption="low")
+        overridden = replace(
+            plain,
+            caption_state_override=torch.zeros(1, 2, 4),
+            caption_mask_override=torch.ones(1, 2, dtype=torch.bool),
+        )
+        self.assertNotEqual(batch_compatibility_key(plain), batch_compatibility_key(overridden))
+        voice_overridden = replace(overridden, caption_override_kind="voice")
+        style_overridden = replace(overridden, caption_override_kind="style")
+        self.assertNotEqual(
+            batch_compatibility_key(voice_overridden), batch_compatibility_key(style_overridden)
+        )

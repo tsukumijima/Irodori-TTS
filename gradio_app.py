@@ -47,6 +47,7 @@ from irodori_tts.request import (
     DEFAULT_SPEAKER_KV_MIN_T,
 )
 
+
 DEFAULT_HF_CHECKPOINT = "Aratako/Irodori-TTS-v5-Small"
 MAX_CANDIDATES = 32
 AUDIO_COLUMNS = 4
@@ -104,22 +105,24 @@ RF_ONLY_FIELDS = (
     "sway_coeff",
 )
 COMMON_FIELDS = (
-    "style_caption",
     "lora_adapter",
     "duration_scale",
     "max_seconds",
+    "strict_duration_limit",
     "num_steps",
     "num_candidates",
     "context_kv_cache",
     "max_text_len",
-    "max_voice_len",
-    "max_style_len",
     "decode_mode",
     "trim_tail",
     "tail_window_size",
     "tail_std_threshold",
     "tail_mean_threshold",
 )
+# v5 has separate voice and style captions.
+V5_CAPTION_FIELDS = ("style_caption", "max_voice_len", "max_style_len")
+# v4 has a single caption.
+V4_CAPTION_FIELDS = ("caption", "max_caption_len", "cfg_scale_caption")
 REFERENCE_FIELDS = ("ref_normalize_db", "ref_ensure_max", "max_ref_seconds")
 # Fields typed into a text box that may stay blank, with the label an error names them by.
 OPTIONAL_INT_FIELDS = {
@@ -128,6 +131,7 @@ OPTIONAL_INT_FIELDS = {
     "max_text_len": "Max text tokens",
     "max_voice_len": "Max voice caption tokens",
     "max_style_len": "Max style caption tokens",
+    "max_caption_len": "Max caption tokens",
 }
 OPTIONAL_FLOAT_FIELDS = {
     "truncation_factor": "Noise truncation factor",
@@ -212,8 +216,13 @@ def _setting(values: Values, name: str) -> Any:
 
 
 def build_runtime_key(values: Values, *, checkpoint_path: str) -> RuntimeKey:
-    """The runtime key the model controls describe, for an already resolved checkpoint."""
-    return RuntimeKey(checkpoint=checkpoint_path, **{name: values[name] for name in KEY_FIELDS})
+    """The runtime key the model controls describe, for an already resolved checkpoint. A
+    blank reading LoRA adapter box selects none."""
+    settings = {name: values[name] for name in KEY_FIELDS}
+    if settings["split_rare_tokens"] == "auto":
+        settings["split_rare_tokens"] = None
+    settings["reading_lora_adapter"] = _blank_to_none(settings["reading_lora_adapter"])
+    return RuntimeKey(checkpoint=checkpoint_path, **settings)
 
 
 def _speaker_fields(values: Values) -> dict[str, Any]:
@@ -240,13 +249,17 @@ def _continuation_fields(values: Values) -> dict[str, Any]:
     }
 
 
-def build_request(values: Values, *, is_meanflow: bool = False) -> SamplingRequest:
+def build_request(
+    values: Values, *, is_meanflow: bool = False, is_v4: bool = False
+) -> SamplingRequest:
     """The request the page describes.
 
     A MeanFlow checkpoint has its guidance distilled in, so the RF-only controls (hidden
-    for it) are left out and keep their defaults.
+    for it) are left out and keep their defaults. A v4.1 checkpoint takes its single
+    caption instead of the style caption (the voice caption source is not offered for it).
     """
     names = COMMON_FIELDS if is_meanflow else COMMON_FIELDS + RF_ONLY_FIELDS
+    names += V4_CAPTION_FIELDS if is_v4 else V5_CAPTION_FIELDS
     settings = {name: _setting(values, name) for name in names}
     manual = values["duration_mode"] == DURATION_MANUAL
     return SamplingRequest(
@@ -254,7 +267,7 @@ def build_request(values: Values, *, is_meanflow: bool = False) -> SamplingReque
         seed=_optional_int(values["seed"], "Seed"),
         seconds=values["seconds"] if manual else None,
         **_speaker_fields(values),
-        **_continuation_fields(values),
+        **({} if is_v4 else _continuation_fields(values)),
         **settings,
     )
 
@@ -269,6 +282,8 @@ class CheckpointTraits:
     is_meanflow: bool = False
     supports_voice_caption: bool = True
     has_duration_predictor: bool = True
+
+    is_v4: bool = False
     # Longest audio of one generation, in seconds.
     max_seconds: float = SamplingConfig.max_clip_frames / FRAMES_PER_SECOND
 
@@ -276,10 +291,10 @@ class CheckpointTraits:
     def of(cls, runtime: InferenceRuntime) -> CheckpointTraits:
         return cls(
             is_meanflow=runtime.is_meanflow,
-            supports_voice_caption=meanflow_supports_voice_caption(
-                runtime.model_cfg, runtime.train_cfg
-            ),
+            supports_voice_caption=not runtime.is_v4
+            and meanflow_supports_voice_caption(runtime.model_cfg, runtime.train_cfg),
             has_duration_predictor=bool(runtime.model_cfg.use_duration_predictor),
+            is_v4=runtime.is_v4,
             max_seconds=runtime.defaults.max_clip_frames / FRAMES_PER_SECOND,
         )
 
@@ -289,6 +304,8 @@ class CheckpointTraits:
 
     @property
     def kind(self) -> str:
+        if self.is_v4:
+            return "v4.1 RF"
         return "MeanFlow" if self.is_meanflow else "RF"
 
 
@@ -351,11 +368,15 @@ def describe_runtime(runtime: InferenceRuntime, *, loaded_now: bool) -> str:
             else "manual only (this checkpoint has no Duration Predictor)"
         ),
     ]
-    if not traits.supports_voice_caption:
+    if traits.is_v4:
+        lines.append("captions: one caption (v4.1); no voice caption and no continuation")
+    elif not traits.supports_voice_caption:
         lines.append("voice caption: not available (distilled without voice captions)")
-    if key.split_rare_tokens:
+    if key.split_rare_tokens or (key.split_rare_tokens is None and traits.is_v4):
         lines.append("rare-token splitting: on")
-    if not runtime.watermarker.ready:
+    if runtime.watermarker is None:
+        lines.append("SilentCipher watermark: disabled")
+    elif not runtime.watermarker.ready:
         lines.append(
             "warning: SilentCipher watermark is unavailable; generated audio will not be "
             "watermarked."
@@ -387,7 +408,7 @@ def generate(
 ) -> tuple[list[str], SamplingResult]:
     """Synthesize the page's request; returns the saved WAV of each candidate and the result."""
     runtime, _ = load_runtime(values)
-    request = build_request(values, is_meanflow=runtime.is_meanflow)
+    request = build_request(values, is_meanflow=runtime.is_meanflow, is_v4=runtime.is_v4)
     result = runtime.synthesize(request, step_callback=step_callback)
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -398,7 +419,7 @@ def generate(
     return paths, result
 
 
-def _readable_errors(fn: Callable) -> Callable:
+def _readable_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Show what an event handler raised as an error message on the page."""
 
     @functools.wraps(fn)
@@ -734,12 +755,23 @@ def _build_model_section(c: dict[str, Any], w: dict[str, Any], *, checkpoint: st
                     info="Uncheck to save host RAM at the cost of slower CUDA transfers.",
                     value=KEY_DEFAULTS["pin_memory"],
                 )
-                c["split_rare_tokens"] = gr.Checkbox(
+                c["split_rare_tokens"] = gr.Dropdown(
                     label="Split rare tokens",
-                    info="Encode the text without rare long tokens, which the model can "
-                    "misread. Only for checkpoints with the tokenizer the rule was tuned on.",
-                    value=KEY_DEFAULTS["split_rare_tokens"],
+                    info="The model default enables splitting on v4 and disables it on v5.",
+                    choices=[("Model default", "auto"), ("On", True), ("Off", False)],
+                    value="auto",
                 )
+                c["enable_watermark"] = gr.Checkbox(
+                    label="SilentCipher watermark",
+                    info="Embed the watermark into the generated audio.",
+                    value=KEY_DEFAULTS["enable_watermark"],
+                )
+            c["reading_lora_adapter"] = gr.Textbox(
+                label="Reading LoRA adapter (optional)",
+                info="Reading and accent control LoRA (adapter.safetensors) for v4.1 "
+                "checkpoints; blank uses none.",
+                value="",
+            )
         with gr.Row():
             w["load_button"] = gr.Button("Load model")
             w["unload_button"] = gr.Button("Unload model")
@@ -784,8 +816,7 @@ def _build_condition_section(c: dict[str, Any], w: dict[str, Any]) -> None:
                 visible=shown["voice_caption"],
             )
             w["voice_caption_unsupported"] = gr.Markdown(
-                "This MeanFlow checkpoint was distilled without voice captions. "
-                "Choose another speaker source.",
+                _voice_caption_unsupported_text(UNLOADED_TRAITS),
                 visible=shown["voice_caption_unsupported"],
             )
             with gr.Group(visible=shown["reference_panel"]) as w["reference_panel"]:
@@ -810,6 +841,13 @@ def _build_condition_section(c: dict[str, Any], w: dict[str, Any]) -> None:
                 "Works with any speaker source.",
                 lines=2,
             )
+            c["caption"] = gr.Textbox(
+                label="Caption (optional, v4.1 checkpoints)",
+                info="Describes the voice and how the text is spoken. Works with any speaker "
+                "source.",
+                lines=2,
+                visible=False,
+            )
             c["continuation_enabled"] = gr.Checkbox(
                 label="Continue from existing audio", value=False
             )
@@ -827,6 +865,28 @@ def _build_condition_section(c: dict[str, Any], w: dict[str, Any]) -> None:
         inputs=[c["continuation_enabled"]],
         outputs=[w["continuation_panel"]],
         api_visibility="private",
+    )
+
+
+def _voice_caption_unsupported_text(traits: CheckpointTraits) -> str:
+    """
+    声質キャプションを使えないチェックポイントで、声質キャプションの欄の代わりに出す説明を返す。
+
+    Args:
+        traits (CheckpointTraits): 読み込んだチェックポイントの形質
+
+    Returns:
+        str: 表示する Markdown
+    """
+
+    if traits.is_v4:
+        return (
+            "This v4.1 checkpoint has no voice caption; describe the voice in the Caption box "
+            "and choose another speaker source."
+        )
+    return (
+        "This MeanFlow checkpoint was distilled without voice captions. "
+        "Choose another speaker source."
     )
 
 
@@ -919,6 +979,14 @@ def _build_rf_section(c: dict[str, Any], w: dict[str, Any]) -> None:
             c["cfg_scale_speaker"] = scale("cfg_scale_speaker", "Speaker guidance")
             c["cfg_scale_voice"] = scale("cfg_scale_voice", "Voice caption guidance")
             c["cfg_scale_style"] = scale("cfg_scale_style", "Style caption guidance")
+            c["cfg_scale_caption"] = gr.Slider(
+                label="Caption guidance (v4.1)",
+                minimum=0.0,
+                maximum=10.0,
+                value=d["cfg_scale_caption"],
+                step=0.1,
+                visible=False,
+            )
         gr.Markdown("Guidance interval in flow time (t = 1 is noise).")
         with gr.Row():
             c["cfg_min_t"] = flow_time("cfg_min_t", "Guidance from t (text, speaker)")
@@ -1005,6 +1073,18 @@ def _build_advanced_section(c: dict[str, Any], w: dict[str, Any]) -> None:
                 c["max_style_len"] = _optional_number(
                     "Max style caption tokens", placeholder="checkpoint limit"
                 )
+                c["max_caption_len"] = gr.Textbox(
+                    label="Max caption tokens (v4.1)",
+                    value="",
+                    placeholder="checkpoint limit",
+                    max_lines=1,
+                    visible=False,
+                )
+            c["strict_duration_limit"] = gr.Checkbox(
+                label="Fail when the predicted length exceeds Max seconds",
+                info="Off cuts the speech at Max seconds instead.",
+                value=d["strict_duration_limit"],
+            )
         with gr.Group():
             gr.Markdown("**Decoding**")
             with gr.Row():
@@ -1062,6 +1142,14 @@ def _build_output_section(w: dict[str, Any]) -> list[gr.Audio]:
 TRAIT_OUTPUTS = (
     "voice_caption",
     "voice_caption_unsupported",
+    "style_caption",
+    "caption",
+    "cfg_scale_voice",
+    "cfg_scale_style",
+    "cfg_scale_caption",
+    "max_voice_len",
+    "max_style_len",
+    "max_caption_len",
     "rf_panel",
     "meanflow_note",
     "num_steps",
@@ -1069,6 +1157,8 @@ TRAIT_OUTPUTS = (
     "seconds",
     "duration_scale",
     "max_seconds",
+    "continuation_enabled",
+    "continuation_panel",
 )
 
 
@@ -1078,10 +1168,20 @@ def trait_updates(traits: CheckpointTraits, values: Values) -> dict[str, Any]:
     duration_mode = duration_mode_for(traits, values["duration_mode"])
     manual = duration_mode == DURATION_MANUAL
     return {
+        "voice_caption": gr.update(visible=shown["voice_caption"]),
+        "voice_caption_unsupported": gr.update(
+            visible=shown["voice_caption_unsupported"],
+            value=_voice_caption_unsupported_text(traits),
+        ),
         **{
-            name: gr.update(visible=shown[name])
-            for name in ("voice_caption", "voice_caption_unsupported")
+            name: gr.update(visible=not traits.is_v4)
+            for name in ("style_caption", "cfg_scale_voice", "cfg_scale_style")
         },
+        **{name: gr.update(visible=traits.is_v4) for name in ("caption", "cfg_scale_caption")},
+        **{
+            name: gr.update(visible=not traits.is_v4) for name in ("max_voice_len", "max_style_len")
+        },
+        "max_caption_len": gr.update(visible=traits.is_v4),
         "rf_panel": gr.update(visible=not traits.is_meanflow),
         "meanflow_note": gr.update(visible=traits.is_meanflow),
         "num_steps": gr.update(placeholder=_steps_placeholder(traits)),
@@ -1101,6 +1201,13 @@ def trait_updates(traits: CheckpointTraits, values: Values) -> dict[str, Any]:
         "max_seconds": gr.update(
             value=_max_seconds_text(values["max_seconds"], traits),
             placeholder=_max_seconds_placeholder(traits),
+        ),
+        # Clear the previous choice when switching to a model without continuation.
+        "continuation_enabled": (
+            gr.update(value=False, visible=False) if traits.is_v4 else gr.update(visible=True)
+        ),
+        "continuation_panel": gr.update(
+            visible=(not traits.is_v4) and bool(values["continuation_enabled"])
         ),
     }
 
@@ -1142,11 +1249,11 @@ def build_ui(
         inputs = set(c.values())
         widgets = {**c, **w}
 
-        def named(data: dict) -> dict[str, Any]:
+        def named(data: dict[Any, Any]) -> dict[str, Any]:
             return {name: data[component] for name, component in c.items()}
 
         @_readable_errors
-        def on_load(data: dict):
+        def on_load(data: dict[Any, Any]):
             values = named(data)
             runtime, loaded_now = load_runtime(values)
             traits = CheckpointTraits.of(runtime)
@@ -1155,7 +1262,7 @@ def build_ui(
             return [status, traits] + [updates[name] for name in TRAIT_OUTPUTS]
 
         @_readable_errors
-        def on_generate(data: dict, progress=gr.Progress()):  # noqa: B008
+        def on_generate(data: dict[Any, Any], progress=gr.Progress()):
             paths, result = generate(
                 named(data),
                 output_dir=Path(output_dir),

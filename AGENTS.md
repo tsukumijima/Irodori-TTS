@@ -69,16 +69,16 @@ AI コーディングエージェント向けに、ブランチ運用とコン�
 - warm-start 用の `--speaker-inversion-init-embedding` は新しい最適化として扱い、完全再開の代替として案内しない
 - 話者トークンの学習は upstream と同じ乱数初期化の自由トークンだけを提供する。参照由来の固定基準に制約付きの残差を学習する方式は、乱数初期化の 16 トークンより劣ると確認して撤去済みであり、再導入しない。参照由来のゼロショット埋め込みからの warm-start も同様に劣ったため、推奨手順として案内しない
 
-## v4.1 互換の契約
+## v4 系との互換性
 
-- v5 のコードベースを土台に、v4.1 のモデル (公開された v4.1-Small と同じ構成) の推論・学習・チェックポイント変換を同じコードで扱う。v4.1 専用の別コードベースは持たない
-- v4.1 の構成は `irodori_tts.config.V41ModelConfig` で表し、v4.1 の学習コードが保存していた `model_config` のキーをそのまま厳密に読み込む。v5 と v4.1 はモデル構成のキー集合で見分ける (`is_v41_model_config_keys`)
+- v4-Small と v4.1-Small は Duration Predictor の重みが異なる同じ構成のモデルとして扱う。v5 と同じコードで推論・学習・チェックポイント変換を行う
+- v4 系の構成は `irodori_tts.config.V4ModelConfig` で表し、保存済みの `model_config` のキー集合で v5 と見分ける (`is_v4_model_config_keys`)
 - v5 の `ModelConfig` には v4.1 用のフィールドを追加せず、v5 のチェックポイントとエクスポートの形式を upstream と同一に保つ。v4.1 のエクスポートは v4.1 の学習コードと同じ形式 (`max_text_len`・`max_caption_len`・`ref_max_seconds`) で書く
 - v4.1 のモデルは v4.1 の重みと同じパラメーター名と登録順を持つ (`wk_caption` / `wv_caption` を持ち、`prefix_encoder`・`style_encoder`・`pretrained_caption_backbone`・`wk_latent` を持たない)。v4.1 の単一キャプションは `Conditions` の `voice` の枠で受け渡し、`CONDITION_NAMES` は変えない
-- v4.1 の数値の挙動は v4.1 の学習時の形を保つ。参照音声は完全なパッチだけを有効とし、Duration Predictor は `token_sum_dual_adarn_zero_no_aux`、キャプションは接頭辞なし、本文は v4.1 の正規化規則 (`normalize_v41_text`)、キャプションの CFG は本文・話者と同じ区間を使う。v5 の挙動はこれらの分岐の影響を受けない
+- v4 系では完全な参照パッチだけを使い、本文とキャプションは学習時の固定長に揃える。本文には `normalize_v4_text` を適用し、単一のキャプションには接頭辞を付けない。キャプションの CFG は本文・話者と同じ区間を使う
 - v4.1 の学習レシピ (`configs/train_v4_small*.yaml`) は `model` 節に v4.1 の構成をそのまま持ち、`train` 節と `sampling` 節は現行の設定名で書く。v4.1 の manifest は1行に `caption` (文字列か文字列の配列) を1つ持つ
 - v4.1 で扱わないものは、MeanFlow 蒸留・継続生成・注釈タグ・v5 の重みからの初期化である (v4.1 の重みから v5 のモデルを初期化する upstream の経路は残す)。v3 以前の構成は扱わない
-- v4.1 の互換に関わる変更では、`tests/test_v41_compat.py` と、v5 の挙動を固定する upstream のテスト (`tests/test_model.py` など) を両方実行する
+- v4 系の変更時は `tests/test_v4_compat.py` と v5 のテストを両方実行する。保存時の乱数状態から学習を再現するため、v4 系の RF 学習では時刻・ノイズを条件ドロップアウトより先に抽選し、v5 は上流の順序を守る
 
 ## upstream のコード構成と不変条件
 
@@ -124,8 +124,10 @@ through them. `docs/architecture.md` has a module map of the whole package.
 Tests live in `tests/`, one file per area (`test_model.py`, `test_training_config.py`,
 `test_lora.py`, ...). `tests/support.py` builds tiny models, tokenizers and checkpoints; use
 it instead of real weights. `tests/test_end_to_end.py` is the one slow test: it runs the
-command-line scripts as subprocesses on a tiny model. The v4.1 compatibility is covered by
-`tests/test_v41_compat.py`.
+command-line scripts as subprocesses on a tiny model. The v4 family is covered by
+`tests/test_v4_compat.py`.
+
+When asked to write synthesis text, tags or captions, follow [the Irodori-TTS skill](skills/irodori-tts/SKILL.md).
 
 ### Invariants
 
@@ -145,8 +147,8 @@ a side effect of another change.
 3. **No truncation of inputs.** Text and captions over their token limits, and training
    clips over `sampling.max_clip_frames`, are errors. Inference bounds the generated
    duration and may crop the preceding audio of a continuation to fit the sampling window.
-4. **v5 and v4.1.** v5 checkpoints load as v5 models and v4.1 checkpoints as v4.1 models
-   (see 「v4.1 互換の契約」 above); nothing older loads. The reader of the published v4.1
+4. **v5 and v4.** v4 and v4.1 checkpoints share one architecture, distinct from v5.
+   The reader of the published v4.1
    weights in `irodori_tts/initialization.py` also starts RF training of a v5 model from
    them.
 5. **Public inference API.** The names in `__all__` of `irodori_tts.inference_runtime`
@@ -154,9 +156,9 @@ a side effect of another change.
    `SamplingRequest`, `SamplingResult`, `batch_compatibility_key`, `get_cached_runtime`,
    `clear_cached_runtime`, `default_runtime_device`, `list_available_runtime_devices`,
    `list_available_runtime_precisions`, `download_hf_checkpoint`, `save_wav`, and in this
-   fork `InputLimitExceededError`, `SpeakerCondition`, `SpeakerInversionBaseCondition`)
-   are used by external callers. Keep them importable from that module with the same
-   roles.
+   fork `CaptionCondition`, `InputLimitExceededError`, `InputLimits`, `InputTokenCounts`,
+   `SpeakerCondition`) are used by external callers. Keep
+   them importable from that module with the same roles.
 6. **Random draws in training.** Seeded runs depend on the order and number of random
    draws; the docstrings in `irodori_tts/training/step.py` and `condition_dropout.py`
    state the order. Changing it changes every seeded run.
@@ -172,7 +174,7 @@ a side effect of another change.
 - No compatibility shims: no version switches, no aliases or re-exports for old names, no
   options kept "just in case". If something is replaced, the old form is removed. The v4.1
   compatibility of this fork is the one deliberate exception: its branches are keyed on
-  `V41ModelConfig` (`model.is_v41`) and kept to the places where v4.1 behaves differently.
+  `V4ModelConfig` (`model.is_v4`) and kept to the places where v4 behaves differently.
 - Fail loudly: validate early and raise an error that names the offending key or file,
   rather than falling back to a default.
 - Units are part of names: `*_frames` are latent frames, `*_seconds` seconds, `*_len` token
@@ -201,7 +203,7 @@ checkpoint does not store takes the dataclass default (only unknown keys are err
 default must therefore reproduce the behavior of every released checkpoint exactly. Also
 add the field to `_V5_ONLY` in `irodori_tts/initialization.py` (unless v4.1 configs have
 it), or the published v4.1 weights are not recognized any more. Removing or renaming a
-field makes every existing checkpoint fail to load (unknown key). `V41ModelConfig` is the
+field makes every existing checkpoint fail to load (unknown key). `V4ModelConfig` is the
 format the v4.1 code saved; do not add, remove or rename its fields.
 
 **Add a `train.py` option.** Add one `add_argument` in `build_parser`

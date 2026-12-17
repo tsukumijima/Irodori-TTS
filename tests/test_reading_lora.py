@@ -8,7 +8,7 @@ import copy
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -17,6 +17,9 @@ from safetensors.torch import save_file
 from tokenizers import Tokenizer, models
 from transformers import PreTrainedTokenizerFast
 
+from irodori_tts.checkpoint import InferenceDefaults
+from irodori_tts.config import V4ModelConfig
+from irodori_tts.inference_runtime import InferenceRuntime, SamplingRequest
 from irodori_tts.limits import InputLimitExceededError
 from irodori_tts.reading_lora import (
     TAG_MIDDLE,
@@ -334,6 +337,82 @@ def _capture_pass2_rows(
         text, spans, encode_lora_fn=capture_lora, device="cpu", **kwargs
     )
     return result, rows
+
+
+def _build_planning_runtime(adapter: V4ScopedTextLoRAController) -> Any:
+    """
+    v4.1 のチェックポイントを読み込んだ状態の、要求の計画段階だけを動かすランタイムを組み立てる。
+
+    Args:
+        adapter (V4ScopedTextLoRAController): ランタイムへ装着する読み・アクセント制御 LoRA
+
+    Returns:
+        Any: `_plan_request()` を呼べるランタイム
+    """
+
+    runtime = cast(Any, InferenceRuntime.__new__(InferenceRuntime))
+    runtime.key = SimpleNamespace(
+        model_device="cpu", model_precision="fp32", codec_device="cpu", codec_precision="fp32"
+    )
+    runtime.model_cfg = V4ModelConfig()
+    runtime.train_cfg = None
+    runtime.defaults = InferenceDefaults.from_train_config(None, v4=True)
+    runtime.codec = SimpleNamespace(sample_rate=25, model=SimpleNamespace(hop_length=1))
+    runtime.watermarker = None
+    runtime.reading_lora = adapter
+    return runtime
+
+
+@pytest.mark.parametrize("text", ["「雨と雪」", "  「雨と雪」  ", "\t【雨と雪】", "[n]　雨と雪"])
+def test_synthesize_maps_reading_to_the_original_character(text: str, tmp_path: Path) -> None:
+    tokenizer = _build_unigram_tokenizer()
+    _, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+    runtime = _build_planning_runtime(adapter)
+    start = text.index("雨")
+    plan = runtime._plan_request(
+        SamplingRequest(text=text, reading_spans=(ReadingSpan(start, start + 1, ("ア", "メ")),)),
+        log_fn=lambda _message: None,
+    )
+    # ランタイムが LoRA へ渡す本文と読み指定で、実トークナイザが読みを原文の文字へ当てる
+    encoded = adapter.encode_two_pass_spliced(
+        plan.normalized_text, plan.reading_spans, device="cpu"
+    )
+    [span] = encoded.applied_spans
+    assert plan.normalized_text[span.char_start : span.char_end] == "雨"
+    assert span.reading_moras == ("ア", "メ")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "「雨と雪」",
+        "  「雨と雪」  ",
+        "\t【雨と雪】",
+        "[n]　雨と雪",
+        "（雨と雪）？",
+        "雨と雪…...",
+        "ﾃｽﾄの雨",
+    ],
+)
+def test_char_span_normalization_matches_inference_runtime(text: str, tmp_path: Path) -> None:
+    tokenizer = _build_unigram_tokenizer()
+    _, adapter = _build_dummy_model_and_adapter(tmp_path, tokenizer)
+    runtime = _build_planning_runtime(adapter)
+    start = text.index("雨")
+    plan = runtime._plan_request(
+        SamplingRequest(text=text, reading_spans=(ReadingSpan(start, start + 1, ("ア", "メ")),)),
+        log_fn=lambda _message: None,
+    )
+
+    # 学習データの整形に使う関数が、推論時と同じ本文と文字範囲を返すことを確認する
+    normalized_text, mapped_spans = normalize_text_with_char_spans(
+        text, [(start, start + 1)], v4=True
+    )
+    assert normalized_text == plan.normalized_text
+    assert mapped_spans == [(span.char_start, span.char_end) for span in plan.reading_spans]
+    assert (
+        normalized_text[plan.reading_spans[0].char_start : plan.reading_spans[0].char_end] == "雨"
+    )
 
 
 def test_char_span_normalization_drops_removed_span_and_rejects_outside_span() -> None:
