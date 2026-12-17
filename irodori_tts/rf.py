@@ -375,6 +375,13 @@ def sample_euler_rf_cfg(
             speaker=noise * cond.speaker.std().clamp_min(1e-6),
             speaker_mask=cond.speaker_mask,
         )
+    # Prefix audio carries the same speaker identity, so mask it on the
+    # speaker-unconditional branch for rows that actually have a speaker reference.
+    has_speaker_row = cond.speaker_mask.any(dim=1, keepdim=True)
+    dropped["speaker"] = replace(
+        dropped["speaker"],
+        prefix_mask=cond.prefix_mask & ~has_speaker_row,
+    )
 
     # Conditions guided at each step; the tag term is active where its coefficient is nonzero.
     min_t = {

@@ -359,6 +359,42 @@ class GuidanceTests(unittest.TestCase):
                     self.assertTrue(torch.equal(unconditional_mask, mask))
                     self.assertFalse(torch.equal(conditional[mask], unconditional[mask]))
 
+    def test_speaker_unconditional_branch_masks_continuation_prefix(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        for mode in ("independent", "alternating"):
+            for speaker_uncond_mode in ("mask", "noise"):
+                with self.subTest(mode=mode, speaker_uncond_mode=speaker_uncond_mode):
+                    b = batch()
+                    # Give both rows continuation audio, with a speaker reference on row 1 only.
+                    b["prefix_mask"].zero_()
+                    b["prefix_mask"][:, :5] = True
+                    b["target_start"] = torch.tensor([60, 5])
+                    b["ref_mask"].zero_()
+                    b["ref_mask"][1, :1] = True
+                    with patch.object(
+                        model,
+                        "velocity",
+                        wraps=model.velocity,
+                    ) as forward:
+                        generate_latents(
+                            model,
+                            b,
+                            4,
+                            max_prefix_frames=7,
+                            num_steps=1,
+                            speaker_uncond_mode=speaker_uncond_mode,
+                            guidance=CfgGuidance(
+                                scale_speaker=3, scale_text=0, scale_voice=0, scale_style=0
+                            ),
+                            rf_options={"cfg_guidance_mode": mode},
+                        )
+                    prefix_masks = torch.cat(
+                        [c.args[2].prefix_mask for c in forward.call_args_list]
+                    )
+                    conditional_prefix, unconditional_prefix = prefix_masks.chunk(2)
+                    self.assertEqual(conditional_prefix.any(1).tolist(), [True, True])
+                    self.assertEqual(unconditional_prefix.any(1).tolist(), [True, False])
+
 
 class GenerationTests(unittest.TestCase):
     def setUp(self):
