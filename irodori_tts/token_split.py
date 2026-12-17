@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 from .text_normalization import ANNOTATION_TAG_PATTERN
 
@@ -104,7 +105,7 @@ FORCE_DISABLE_TOKENS = frozenset(
 )
 
 # Above the threshold, but misread as one token; split exactly like this.
-FORCE_SPLITS = {
+FORCE_SPLITS: dict[str, tuple[str, ...]] = {
     "セブンイレブン": ("セブン", "イレブン"),
     "楽天市場": ("楽天", "市場"),
     "外壁塗装": ("外壁", "塗装"),
@@ -216,9 +217,25 @@ def _is_disabled_piece(piece: str, score: float) -> bool:
 
 
 class RareTokenSplitter:
-    """Encode text without the rare long tokens of a Unigram `tokenizers.Tokenizer`."""
+    """
+    Unigram トークナイザの低頻度な長トークンを避けて符号化するラッパー。
 
-    def __init__(self, backend_tokenizer) -> None:
+    推論時に低頻度トークンのスコアを下げた複製トークナイザで再分割し、
+    強制分割テーブルの対象語は確定済みの部分トークン列と文字オフセットへ展開する。
+    注釈タグは読み上げる本文ではないため、変更前のトークナイザと同じトークンを保つ。
+    """
+
+    def __init__(self, backend_tokenizer: Any) -> None:
+        """
+        既存の `tokenizers.Tokenizer` から低頻度トークンを無効化した複製を構築する。
+
+        Args:
+            backend_tokenizer (Any): Fast Tokenizer の `backend_tokenizer` インスタンス
+
+        Raises:
+            ValueError: 対象トークナイザが Unigram モデルまたは語彙を持たない場合
+        """
+
         from tokenizers import Tokenizer
 
         serialized = backend_tokenizer.to_str()
@@ -237,29 +254,95 @@ class RareTokenSplitter:
         for tokenizer in (self.plain, self.tokenizer):
             tokenizer.no_padding()
             tokenizer.no_truncation()
-        # token id -> ids of its pieces, for FORCE_SPLITS words present in the vocabulary.
-        self.forced: dict[int, list[int]] = {}
+
+        # Cache the IDs and lengths of forced splits. Prefer the first piece with
+        # a leading ▁ when the original token has one, preserving the word boundary.
+        unk_id_raw = model.get("unk_id")
+        unk_id: int | None = int(unk_id_raw) if isinstance(unk_id_raw, int) else None
+        self.forced: dict[int, tuple[int, ...]] = {}
+        self.forced_piece_lengths: dict[int, tuple[int, ...]] = {}
         for word, pieces in FORCE_SPLITS.items():
-            word_id = self.tokenizer.token_to_id(word)
-            if word_id is None:
-                continue
-            ids, length = [], 0
-            for piece in pieces:
-                piece_id = self.tokenizer.token_to_id(piece)
-                if piece_id is not None:
-                    ids.append(piece_id)
-                    length += len(piece)
+            for surface_key in (word, f"▁{word}"):
+                word_id_raw = self.tokenizer.token_to_id(surface_key)
+                if word_id_raw is None:
                     continue
-                encoding = self.tokenizer.encode(piece, add_special_tokens=False)
-                for token_id, (start, end) in zip(encoding.ids, encoding.offsets, strict=True):
-                    if start != end:  # skip a bare "▁" the pre-tokenizer may add
-                        ids.append(token_id)
-                        length += end - start
-            if length == len(word):
-                self.forced[word_id] = ids
+                word_id = int(word_id_raw)
+                if word_id in self.forced:
+                    continue
+                has_leading_space = surface_key.startswith("▁")
+                ids: list[int] = []
+                piece_lengths: list[int] = []
+                total_length = 0
+                valid = True
+                for piece_index, piece in enumerate(pieces):
+                    piece_id = (
+                        self.tokenizer.token_to_id(f"▁{piece}")
+                        if has_leading_space is True and piece_index == 0
+                        else None
+                    )
+                    if piece_id is None:
+                        piece_id = self.tokenizer.token_to_id(piece)
+                    if piece_id is not None:
+                        piece_id_int = int(piece_id)
+                        if unk_id is not None and piece_id_int == unk_id:
+                            valid = False
+                            break
+                        ids.append(piece_id_int)
+                        piece_lengths.append(len(piece))
+                        total_length += len(piece)
+                        continue
+                    encoding = self.tokenizer.encode(piece, add_special_tokens=False)
+                    piece_added = 0
+                    for token_id, (start, end) in zip(encoding.ids, encoding.offsets, strict=True):
+                        token_id_int = int(token_id)
+                        if unk_id is not None and token_id_int == unk_id:
+                            valid = False
+                            break
+                        # A standalone ▁ added by the pre-tokenizer has no source characters.
+                        if start != end:
+                            ids.append(token_id_int)
+                            piece_len = int(end) - int(start)
+                            piece_lengths.append(piece_len)
+                            total_length += piece_len
+                            piece_added += 1
+                    if valid is False or piece_added == 0:
+                        valid = False
+                        break
+                if valid is True and total_length == len(word):
+                    self.forced[word_id] = tuple(ids)
+                    self.forced_piece_lengths[word_id] = tuple(piece_lengths)
 
     def encode(self, text: str) -> list[int]:
-        """Token ids of ``text``; annotation tags keep the ids of the unchanged tokenizer."""
+        """
+        低頻度長トークンを避けたトークン ID 列を返す。
+
+        Args:
+            text (str): 符号化対象の本文
+
+        Returns:
+            list[int]: BOS を含まないトークン ID 列 (注釈タグは変更前のトークナイザの ID を保つ)
+        """
+
+        return self.encode_with_offsets(text)[0]
+
+    def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
+        """
+        出現頻度の低い長いトークンを分割し、トークン ID と原文での文字位置を返す。
+
+        注釈タグにかかる区間は変更前のトークナイザのトークンとオフセットをそのまま使う。
+        読みの指定範囲を分割後のトークン境界に合わせられるように、
+        強制分割した各トークンにも文字数に応じて半開区間 `(start, end)` を割り当てる。
+
+        Args:
+            text (str): 符号化対象の本文
+
+        Returns:
+            tuple[list[int], list[tuple[int, int]]]: `(token_ids, char_offsets)` のタプル
+
+        Raises:
+            RuntimeError: 2つのトークン列が入力文字列全体を覆わない場合
+        """
+
         plain = self.plain.encode(text, add_special_tokens=False)
         split = self.tokenizer.encode(text, add_special_tokens=False)
         in_tag = [False] * (len(text) + 1)
@@ -269,6 +352,7 @@ class RareTokenSplitter:
         # before it is covered by whole tokens in both, so either side can supply them.
         shared_ends = sorted({end for _, end in plain.offsets} & {end for _, end in split.offsets})
         ids: list[int] = []
+        offsets: list[tuple[int, int]] = []
         plain_index = split_index = 0
         for boundary in shared_ends:
             plain_start, split_start = plain_index, split_index
@@ -277,10 +361,70 @@ class RareTokenSplitter:
             while split_index < len(split.ids) and split.offsets[split_index][1] <= boundary:
                 split_index += 1
             if any(any(in_tag[start:end]) for start, end in plain.offsets[plain_start:plain_index]):
-                ids.extend(plain.ids[plain_start:plain_index])
-            else:
-                for token_id in split.ids[split_start:split_index]:
-                    ids.extend(self.forced.get(token_id, (token_id,)))
+                for token_id, (start, end) in zip(
+                    plain.ids[plain_start:plain_index],
+                    plain.offsets[plain_start:plain_index],
+                    strict=True,
+                ):
+                    ids.append(int(token_id))
+                    offsets.append((int(start), int(end)))
+                continue
+            for token_id, (start, end) in zip(
+                split.ids[split_start:split_index],
+                split.offsets[split_start:split_index],
+                strict=True,
+            ):
+                self._append_split_token(int(token_id), int(start), int(end), ids, offsets)
         if plain_index != len(plain.ids) or split_index != len(split.ids):
             raise RuntimeError("Tokenizer offsets do not cover the text")
-        return ids
+        return ids, offsets
+
+    def _append_split_token(
+        self,
+        token_id: int,
+        start: int,
+        end: int,
+        ids: list[int],
+        offsets: list[tuple[int, int]],
+    ) -> None:
+        """
+        分割用トークナイザの1トークンを、強制分割を展開してトークン列とオフセット列へ追加する。
+
+        Args:
+            token_id (int): 分割用トークナイザが返したトークン ID
+            start (int): トークンの開始文字位置
+            end (int): トークンの終了文字位置 (排他的)
+            ids (list[int]): 追加先のトークン ID 列
+            offsets (list[tuple[int, int]]): 追加先の文字オフセット列
+        """
+
+        forced_ids = self.forced.get(token_id)
+        if forced_ids is None:
+            ids.append(token_id)
+            offsets.append((start, end))
+            return
+
+        piece_lengths = self.forced_piece_lengths[token_id]
+        expected_length = sum(piece_lengths)
+        actual_span_length = max(0, end - start)
+        # 正規化で1文字が複数のトークンに展開されると、空の区間ができてしまう
+        # この場合は分割後の各トークンに元の区間を割り当てる
+        if actual_span_length < expected_length:
+            for piece_id in forced_ids:
+                ids.append(piece_id)
+                offsets.append((start, end))
+            return
+        # 後続のトークンの文字位置がずれないよう、先頭の空白 (`▁`) は最初のトークンに含める
+        leading_extra = actual_span_length - expected_length
+        cursor = start
+        for piece_index, (piece_id, piece_len) in enumerate(
+            zip(forced_ids, piece_lengths, strict=True)
+        ):
+            if piece_index == len(forced_ids) - 1:
+                piece_end = end
+            else:
+                step = piece_len + (leading_extra if piece_index == 0 else 0)
+                piece_end = min(end, cursor + step)
+            ids.append(piece_id)
+            offsets.append((cursor, piece_end))
+            cursor = piece_end

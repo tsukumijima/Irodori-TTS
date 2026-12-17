@@ -141,6 +141,36 @@ class PretrainedTextTokenizer:
             token_ids.insert(0, int(bos_id))
         return torch.tensor(token_ids, dtype=torch.long)
 
+    def encode_with_offsets(
+        self, text: str, add_bos: bool | None = None
+    ) -> tuple[list[int], list[tuple[int, int]]]:
+        """
+        :meth:`encode` と同じトークン ID 列と、各トークンの原文での文字位置を返す。
+        :meth:`with_rare_token_split` を使う場合は、分割後の各トークンに文字位置を割り当てる。
+
+        Args:
+            text (str): 符号化対象の本文
+            add_bos (bool | None): BOS トークンを先頭へ付けるか (None の場合はインスタンス既定に従う)
+
+        Returns:
+            tuple[list[int], list[tuple[int, int]]]: トークン ID 列と文字位置の列
+                BOS の文字位置は `(-1, 0)`
+        """
+
+        if self.rare_token_splitter is not None:
+            raw_ids, raw_offsets = self.rare_token_splitter.encode_with_offsets(text)
+        else:
+            encoded = self.tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+            raw_ids = [int(token_id) for token_id in encoded["input_ids"]]
+            raw_offsets = [(int(start), int(end)) for start, end in encoded["offset_mapping"]]
+        use_bos = self.add_bos if add_bos is None else bool(add_bos)
+        if use_bos:
+            bos_id = self.bos_token_id
+            if bos_id is None:
+                raise ValueError("Tokenizer has no bos_token_id but BOS prepend was requested.")
+            return [int(bos_id), *raw_ids], [(-1, 0), *raw_offsets]
+        return raw_ids, raw_offsets
+
 
 def encode_strict(
     tokenizer: PretrainedTextTokenizer,
