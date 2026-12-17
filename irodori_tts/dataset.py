@@ -9,6 +9,7 @@ import json
 import os
 import random
 import typing
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,15 +21,41 @@ from tqdm import tqdm
 from .codec import coerce_latent_shape
 from .config import SamplingConfig
 from .text_normalization import SCOPED_ANNOTATION_TAGS, tag_dropout_text
-from .tokenizer import PretrainedTextTokenizer, encode_text_conditions
+from .tokenizer import (
+    PretrainedTextTokenizer,
+    encode_text_conditions,
+    encode_v4_text_conditions,
+)
 
-_MANIFEST_INDEX_CACHE_VERSION = 7
+
+_MANIFEST_INDEX_CACHE_VERSION = 8
 _SCOPED_OPENING_TAGS = tuple(f"<{name}>" for name in SCOPED_ANNOTATION_TAGS)
 
 
 def _caption_candidates(values: list[Any]) -> list[str]:
     texts = (str(value).strip() for value in values if value is not None)
     return [text for text in texts if text]
+
+
+def _v4_caption_candidates(raw: object) -> list[str]:
+    """
+    v4 系のマニフェストから空でないキャプションの候補を取り出す。
+    `caption` には文字列と文字列の配列のどちらも指定できる。
+
+    Args:
+        raw (object): manifest の `caption` の値
+
+    Returns:
+        list[str]: 前後の空白を除いた空でないキャプションの列 (キャプションがなければ空)
+    """
+
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw.strip()] if raw.strip() else []
+    if isinstance(raw, list):
+        return _caption_candidates(raw)
+    raise ValueError(f"caption must be a string or a string array, got {type(raw).__name__}")
 
 
 def sample_window(length: int, cfg: SamplingConfig, rng=random) -> tuple[int, int, int]:
@@ -103,10 +130,14 @@ class LatentTextDataset(Dataset[dict[str, Any]]):
         base_seed: int = 0,
         tag_dropout: float = 0.0,
         length_repeat: list[list[int]] | None = None,
+        enable_speaker_condition: bool = True,
     ):
         if not 0 <= tag_dropout <= 1:
             raise ValueError("tag_dropout must be in [0, 1]")
         self.tag_dropout = tag_dropout
+        # Speaker Inversion uses the same embedding for every row.
+        self.enable_speaker_condition = enable_speaker_condition
+
         self.sampling = sampling
         self.duration_only = duration_only
         self.base_seed = base_seed
@@ -253,12 +284,17 @@ class LatentTextDataset(Dataset[dict[str, Any]]):
         """
         if self.speaker_group_indices is None:
             return []
-        candidates = self.speaker_group_indices[group_start:group_end].tolist()
-        candidates = [int(c) for c in candidates if int(c) != int(target_sample_index)]
-        if not candidates:
-            return []
-        random.shuffle(candidates)
-        target_frames = random.uniform(float(ref_min_frames), float(ref_max_frames))
+        if isinstance(self, V4LatentTextDataset):
+            # v4 draws a partial Fisher-Yates permutation, stopping at the target length.
+            target_frames = random.uniform(float(ref_min_frames), float(ref_max_frames))
+            candidates = self.reference_candidates(group_start, group_end, target_sample_index)
+        else:
+            candidates = self.speaker_group_indices[group_start:group_end].tolist()
+            candidates = [int(c) for c in candidates if int(c) != int(target_sample_index)]
+            if not candidates:
+                return []
+            random.shuffle(candidates)
+            target_frames = random.uniform(float(ref_min_frames), float(ref_max_frames))
         chosen: list[int] = []
         total = 0
         for sample_index in candidates:
@@ -352,7 +388,8 @@ class LatentTextDataset(Dataset[dict[str, Any]]):
 
         ref_latent: torch.Tensor | None = None
         has_speaker = False
-        if self.speaker_group_offsets is not None:
+
+        if self.enable_speaker_condition and self.speaker_group_offsets is not None:
             speaker_code = int(self.sample_speaker_codes[index])
             if speaker_code >= 0:
                 group_start = int(self.speaker_group_offsets[speaker_code])
@@ -376,26 +413,22 @@ class LatentTextDataset(Dataset[dict[str, Any]]):
                         ref_latent = self._build_ref_latent(ref_indices)
                         has_speaker = True
                 if ref_latent is None:
-                    candidate_pos = group_start + random.randrange(group_size - 1)
-                    ref_sample_index = int(self.speaker_group_indices[candidate_pos])
-                    if ref_sample_index == self._sample_index(index):
-                        ref_sample_index = int(self.speaker_group_indices[group_end - 1])
+                    if isinstance(self, V4LatentTextDataset):
+                        offset = random.randrange(group_size)
+                        ref_sample_index = int(self.speaker_group_indices[group_start + offset])
+                        if ref_sample_index == target_sample_index:
+                            ref_sample_index = int(
+                                self.speaker_group_indices[group_start + (offset + 1) % group_size]
+                            )
+                    else:
+                        candidate_pos = group_start + random.randrange(group_size - 1)
+                        ref_sample_index = int(self.speaker_group_indices[candidate_pos])
+                        if ref_sample_index == target_sample_index:
+                            ref_sample_index = int(self.speaker_group_indices[group_end - 1])
                     ref_item = self._read_item_by_sample_index(ref_sample_index)
                     ref_latent = self._load_latent(ref_item["latent_path"])
                     has_speaker = True
 
-        # A row without a caption list (no key, null or an empty list) has no such
-        # condition; the empty string is what the tokenizer masks out.
-        captions = {}
-        for key in ("voice_captions", "style_captions"):
-            values = item.get(key)
-            if values is None:
-                values = []
-            if not isinstance(values, list):
-                raise ValueError(f"Row {index}: {key} must be a string array")
-            if any(not isinstance(v, str) or not v.strip() for v in values):
-                raise ValueError(f"Row {index}: {key} contains a non-string or empty caption")
-            captions[key] = _caption_candidates(values) or [""]
         length = latent.shape[0]
         if not 0 < length <= self.sampling.max_clip_frames:
             raise ValueError(f"Row {index}: {length} frames exceeds clip policy")
@@ -405,11 +438,27 @@ class LatentTextDataset(Dataset[dict[str, Any]]):
         if not isinstance(text, str) or not text.strip():
             raise ValueError(f"Row {index}: empty text")
 
-        start, target, prefix = (
-            (0, 1, 0) if self.duration_only else sample_window(length, self.sampling)
-        )
-        voice = random.choice(captions["voice_captions"])
-        style = random.choice(captions["style_captions"])
+        if isinstance(self, V4LatentTextDataset):
+            start, target, prefix = 0, 1 if self.duration_only else length, 0
+            candidates = _v4_caption_candidates(item.get("caption", item.get("voice_captions")))
+            voice = random.choice(candidates) if candidates else ""
+            style = ""
+        else:
+            captions = {}
+            for key in ("voice_captions", "style_captions"):
+                values = item.get(key)
+                if values is None:
+                    values = []
+                if not isinstance(values, list):
+                    raise ValueError(f"Row {index}: {key} must be a string array")
+                if any(not isinstance(v, str) or not v.strip() for v in values):
+                    raise ValueError(f"Row {index}: {key} contains a non-string or empty caption")
+                captions[key] = _caption_candidates(values) or [""]
+            start, target, prefix = (
+                (0, 1, 0) if self.duration_only else sample_window(length, self.sampling)
+            )
+            voice = random.choice(captions["voice_captions"])
+            style = random.choice(captions["style_captions"])
         tag_dropped = False
         if self.tag_dropout and random.random() < self.tag_dropout:
             stripped = tag_dropout_text(text)
@@ -428,6 +477,46 @@ class LatentTextDataset(Dataset[dict[str, Any]]):
             "has_speaker": has_speaker,
             "tag_dropped": tag_dropped,
         }
+
+
+class V4LatentTextDataset(LatentTextDataset):
+    """v4 draws captions and references from a stream per worker, saved by the loader."""
+
+    _random_state: tuple[Any, ...] | None = None
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return the worker's state before the next training example."""
+        return {"random_state": self._random_state}
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Restore the worker stream from a v4 training checkpoint."""
+        self._random_state = state_dict["random_state"]
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        """Draw a full clip and its single caption without advancing the process RNG."""
+        state = random.getstate()
+        try:
+            if self._random_state is None:
+                random.seed(torch.initial_seed())
+            else:
+                random.setstate(self._random_state)
+            if self.read_sample is not None:
+                index = int(self.read_sample[index])
+            return self._get_item(index)
+        finally:
+            self._random_state = random.getstate()
+            random.setstate(state)
+
+    def reference_candidates(self, start: int, end: int, target: int) -> typing.Iterator[int]:
+        """Yield shuffled sibling indices without copying the entire speaker group."""
+        assert self.speaker_group_indices is not None
+        swaps = {}
+        for last in reversed(range(end - start)):
+            position = random.randrange(last + 1)
+            index = int(self.speaker_group_indices[start + swaps.get(position, position)])
+            swaps[position] = swaps.get(last, last)
+            if index != target:
+                yield index
 
 
 @dataclass(frozen=True)
@@ -558,7 +647,8 @@ class ManifestIndex:
                         )
                     offsets.append(offset)
                     speaker_id = item.get("speaker_id")
-                    if speaker_id is None:
+                    # A blank speaker ID cannot identify a reference group.
+                    if speaker_id is None or not str(speaker_id).strip():
                         speaker_codes.append(-1)
                     else:
                         speaker_id = str(speaker_id)
@@ -573,6 +663,13 @@ class ManifestIndex:
                 pbar.close()
         if not offsets:
             raise ValueError(f"No valid samples in manifest: {manifest_path}")
+
+        if not any(frames > 0 for frames in num_frames):
+            warnings.warn(
+                "Manifest has no positive num_frames values; reference concatenation will be "
+                f"skipped: {manifest_path}",
+                stacklevel=2,
+            )
         index = cls(
             offsets=torch.tensor(offsets, dtype=torch.int64),
             speaker_codes=torch.tensor(speaker_codes, dtype=torch.int64),
@@ -595,21 +692,33 @@ class TTSCollator:
     max_style_len: int
     # Also encode each text with its annotation tags removed (MeanFlow teacher, tag CFG).
     include_untagged_text: bool = False
+    # v4 uses one caption with no prefix.
+    v4_max_caption_len: int | None = None
 
     def __call__(self, batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         texts = [x["text"] for x in batch]
         bsz = len(batch)
-        out = encode_text_conditions(
-            self.tokenizer,
-            texts,
-            [x["voice"] for x in batch],
-            [x["style"] for x in batch],
-            max_text_len=self.max_text_len,
-            max_voice_len=self.max_voice_len,
-            max_style_len=self.max_style_len,
-            include_untagged_text=self.include_untagged_text,
-            tags_already_dropped=[bool(x.get("tag_dropped")) for x in batch],
-        )
+        if self.v4_max_caption_len is not None:
+            out = encode_v4_text_conditions(
+                self.tokenizer,
+                texts,
+                [x["voice"] for x in batch],
+                max_text_len=self.max_text_len,
+                max_caption_len=self.v4_max_caption_len,
+            )
+
+        else:
+            out = encode_text_conditions(
+                self.tokenizer,
+                texts,
+                [x["voice"] for x in batch],
+                [x["style"] for x in batch],
+                max_text_len=self.max_text_len,
+                max_voice_len=self.max_voice_len,
+                max_style_len=self.max_style_len,
+                include_untagged_text=self.include_untagged_text,
+                tags_already_dropped=[bool(x.get("tag_dropped")) for x in batch],
+            )
 
         latents = [x["latent"] for x in batch]  # each: (T, D)
         latent_batch = torch.zeros(

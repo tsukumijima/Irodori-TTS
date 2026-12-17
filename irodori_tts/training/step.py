@@ -51,6 +51,8 @@ class StepContext:
     use_duration_predictor: bool
     # Frozen RF teacher; required for MeanFlow distillation.
     teacher: TextToLatentRFDiT | None = None
+    # v4 samples RF noise before condition dropout.
+    v4: bool = False
 
     @property
     def meanflow(self) -> bool:
@@ -101,20 +103,33 @@ def training_step(
     and ``duration_only`` objectives; identity-source selection and its dropout stay, and
     MeanFlow validation draws the same dropout as training.
 
-    Random draws come from the global generator of the device, always in this order:
-    condition dropout (:func:`draw_condition_dropout`); then for ``rf`` the timesteps and
-    the noise, for ``meanflow_distill`` the interval and the noise (inside
-    :func:`compute_meanflow_distillation_loss`); ``duration_only`` draws nothing more.
-    Seeded runs reproduce only as long as this order and the number of draws are kept.
+    v5 draws condition dropout first, then the RF timesteps and noise or the MeanFlow
+    interval and noise. v4 RF draws the timesteps and noise before condition dropout.
+    Duration-only training draws only the condition masks.
     """
     train_cfg = ctx.train_cfg
     device = ctx.device
+
+    def draw_rf_inputs():
+        # Use the model device even before the v4 batch transfer.
+        t = sample_stratified_logit_normal_t(
+            batch_size=batch["num_frames"].shape[0],
+            device=device,
+            mean=train_cfg.timestep_logit_mean,
+            std=train_cfg.timestep_logit_std,
+            t_min=train_cfg.timestep_min,
+            t_max=train_cfg.timestep_max,
+        )
+        return t, torch.randn_like(batch["latent"], device=device)
+
+    rf_inputs = draw_rf_inputs() if ctx.v4 and not ctx.duration_only else None
     batch = draw_condition_dropout(
         batch,
         device,
         train_cfg,
         include_duration=ctx.predicts_duration,
         drop_text_style=ctx.meanflow or not validation,
+        v4=ctx.v4,
     )
     num_frames = batch["num_frames"]
 
@@ -138,17 +153,10 @@ def training_step(
     else:
         x0 = batch["latent"]
         latent_mask = batch["latent_mask"]
-        t = sample_stratified_logit_normal_t(
-            batch_size=num_frames.shape[0],
-            device=device,
-            mean=train_cfg.timestep_logit_mean,
-            std=train_cfg.timestep_logit_std,
-            t_min=train_cfg.timestep_min,
-            t_max=train_cfg.timestep_max,
-        )
-        noise = torch.randn_like(x0)
+        t, noise = rf_inputs if rf_inputs is not None else draw_rf_inputs()
         x_t = rf_interpolate(x0, noise, t)
         v_target = rf_velocity_target(x0, noise)
+
         with bf16_autocast(ctx.use_bf16):
             if ctx.use_duration_predictor:
                 v_pred, duration_pred = model(

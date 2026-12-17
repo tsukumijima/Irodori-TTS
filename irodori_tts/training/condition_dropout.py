@@ -4,6 +4,9 @@ A training row has up to four conditions: the text, a reference latent (config a
 ``speaker``), a voice caption and a style caption. :func:`draw_condition_dropout` decides
 per row which of them the model sees and records the decision as boolean ``*_drop`` masks
 in the batch; the model applies them (``Conditions.drop_rows``).
+
+A v4.1 model has one caption (in the voice slot) that it sees together with the reference;
+:func:`draw_condition_dropout` drops the two independently for it (``v4=True``).
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ def draw_condition_dropout(
     *,
     include_duration: bool = False,
     drop_text_style: bool = True,
+    v4: bool = False,
 ) -> dict[str, Any]:
     """Move a collated batch to ``device`` and add its ``*_drop`` row masks.
 
@@ -59,6 +63,10 @@ def draw_condition_dropout(
     Each mask is one ``torch.rand`` call on ``device``, in a fixed order (identity source;
     voice, reference, style; text; then the duration set). Seeded runs depend on that
     order and on the number of calls.
+
+    v4 draws text, caption, duration caption, speaker and duration speaker in that
+    order. It uses both identity sources together. Even an unused duration mask
+    advances the generator in a v4 RF run.
     """
     values = move_batch_to_device(batch, device)
     has_voice = values["voice_mask"].any(1)
@@ -67,7 +75,26 @@ def draw_condition_dropout(
     def draw(probability):
         return torch.rand(has_voice.shape, device=device) < probability
 
+    if v4:
+        if train_cfg.speaker_inversion_enabled:
+            has_ref = torch.ones_like(has_ref)
+        duration_only = train_cfg.train_mode == "duration_only"
+        if drop_text_style and not duration_only:
+            values["text_drop"] = draw(train_cfg.text_condition_dropout)
+        caption = ~has_voice | draw(train_cfg.caption_condition_dropout)
+        duration_caption = ~has_voice | draw(train_cfg.duration_caption_dropout)
+        speaker = ~has_ref | draw(train_cfg.speaker_condition_dropout)
+        duration_speaker = ~has_ref | draw(train_cfg.duration_speaker_dropout)
+        values["voice_drop"] = duration_caption if duration_only else caption
+        values["speaker_drop"] = duration_speaker if duration_only else speaker
+        if include_duration and not duration_only:
+            values["duration_voice_drop"] = duration_caption
+            values["duration_speaker_drop"] = duration_speaker
+        return values
+
     speaker_inversion = train_cfg.speaker_inversion_enabled
+    # Speaker Inversion uses the same learned identity for every row.
+    use_voice = use_ref = torch.zeros_like(has_voice)
     if not speaker_inversion:
         use_voice = has_voice & (~has_ref | draw(train_cfg.voice_probability_with_reference))
         use_ref = has_ref & ~use_voice

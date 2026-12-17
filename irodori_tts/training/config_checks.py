@@ -17,9 +17,9 @@ import torch
 from irodori_tts.checkpoint import (
     check_model_config_compatibility,
     normalize_checkpoint_path,
-    read_v5_model_config,
+    read_model_config,
 )
-from irodori_tts.config import ModelConfig, TrainConfig
+from irodori_tts.config import AnyModelConfig, TrainConfig, V4ModelConfig
 from irodori_tts.dataset import length_repeat_counts
 from irodori_tts.lora import LORA_BIAS_MODES, is_lora_adapter_dir, train_config_uses_lora
 from irodori_tts.training.cli import TRAIN_MODES, WANDB_MODES, RunConfig
@@ -98,6 +98,8 @@ def resolve_mode_settings(run: RunConfig) -> RunConfig:
             f"got {model_cfg.flow_parameterization!r}"
         )
     if train_mode == "meanflow_distill":
+        if isinstance(model_cfg, V4ModelConfig):
+            raise ValueError("train_mode='meanflow_distill' is not available for v4.1 models.")
         if not train_cfg.teacher_checkpoint:
             raise ValueError("train_mode='meanflow_distill' requires train.teacher_checkpoint.")
         if run.resume is None:
@@ -162,7 +164,7 @@ def _check_unit_interval(train_cfg: TrainConfig, *names: str) -> None:
             raise ValueError(f"{name} must be in [0, 1], got {value}")
 
 
-def _check_model(model_cfg: ModelConfig) -> None:
+def _check_model(model_cfg: AnyModelConfig) -> None:
     if model_cfg.pretrained_projector_hidden_ratio <= 0:
         raise ValueError(
             "model.pretrained_projector_hidden_ratio must be > 0, got "
@@ -236,6 +238,20 @@ def _check_conditioning(train_cfg: TrainConfig) -> None:
     if train_cfg.style_condition_dropout_tagged is not None:
         if not 0.0 <= train_cfg.style_condition_dropout_tagged <= 1.0:
             raise ValueError("style_condition_dropout_tagged must be in [0, 1]")
+    _check_unit_interval(train_cfg, "caption_condition_dropout", "duration_caption_dropout")
+    if train_cfg.max_caption_len <= 0:
+        raise ValueError(f"max_caption_len must be > 0, got {train_cfg.max_caption_len}")
+    # Zero disables concatenation of reference clips.
+    if train_cfg.ref_min_seconds < 0.0 or train_cfg.ref_max_seconds < 0.0:
+        raise ValueError(
+            "ref_min_seconds and ref_max_seconds must be non-negative, "
+            f"got {train_cfg.ref_min_seconds} and {train_cfg.ref_max_seconds}."
+        )
+    if train_cfg.ref_max_seconds > 0.0 and train_cfg.ref_min_seconds > train_cfg.ref_max_seconds:
+        raise ValueError(
+            "ref_min_seconds must be less than or equal to ref_max_seconds, "
+            f"got {train_cfg.ref_min_seconds} > {train_cfg.ref_max_seconds}."
+        )
 
 
 def _check_duration(run: RunConfig) -> None:
@@ -250,7 +266,14 @@ def _check_duration(run: RunConfig) -> None:
     if train_cfg.duration_huber_delta <= 0:
         raise ValueError(f"duration_huber_delta must be > 0, got {train_cfg.duration_huber_delta}")
     uses_adapter = train_config_uses_lora(train_cfg) or train_cfg.speaker_inversion_enabled
-    if train_cfg.train_mode == "rf" and model_cfg.use_duration_predictor and not uses_adapter:
+    # The v4 recipes train duration jointly with RF.
+    v4 = isinstance(model_cfg, V4ModelConfig)
+    if (
+        train_cfg.train_mode == "rf"
+        and model_cfg.use_duration_predictor
+        and not uses_adapter
+        and not v4
+    ):
         raise ValueError(
             "train_mode='rf' trains the model without a Duration Predictor: set "
             "model.use_duration_predictor=false. (LoRA and Speaker Inversion keep the "
@@ -310,6 +333,29 @@ def _check_meanflow(run: RunConfig) -> None:
         raise ValueError("meanflow_teacher_device_offset must be non-negative.")
     if train_cfg.meanflow_compile_teacher and not hasattr(torch, "compile"):
         raise RuntimeError("meanflow_compile_teacher requires torch.compile (PyTorch 2+).")
+
+
+def _check_v4(run: RunConfig) -> None:
+    """
+    v4 系で使えない学習設定を検出する。
+    先行音声を使わないため、常にクリップ全体を生成対象とする。
+    注釈タグもないため、タグのドロップアウトは無効にする。
+
+    Args:
+        run (RunConfig): 学習設定
+
+    Raises:
+        ValueError: v4 系で使えない設定を指定した場合
+    """
+
+    train_cfg = run.train_cfg
+    if train_cfg.sampling.full_probability != 1.0:
+        raise ValueError(
+            "v4.1 models have no preceding audio: set sampling.full_probability: 1.0 so every "
+            "read targets its whole clip."
+        )
+    if train_cfg.tag_dropout != 0.0:
+        raise ValueError("v4.1 models have no annotation tags: set tag_dropout: 0.0.")
 
 
 def _check_speaker_inversion(run: RunConfig) -> None:
@@ -402,7 +448,7 @@ def _check_resume(run: RunConfig) -> None:
     if resume is None:
         raise ValueError("_check_resume() requires a resume checkpoint.")
     check_model_config_compatibility(
-        resume.path, read_v5_model_config(resume.model_config), run.model_cfg
+        resume.path, read_model_config(resume.model_config), run.model_cfg
     )
     if train_config_uses_lora(train_cfg):
         if not is_lora_adapter_dir(resume.path):
@@ -429,6 +475,8 @@ def validate_run_config(run: RunConfig) -> list[str]:
     _check_conditioning(train_cfg)
     warnings = _check_data_and_schedule(train_cfg)
     _check_duration(run)
+    if isinstance(run.model_cfg, V4ModelConfig):
+        _check_v4(run)
     if train_cfg.train_mode == "meanflow_distill":
         _check_meanflow(run)
     if train_cfg.speaker_inversion_enabled:

@@ -24,7 +24,7 @@ from datasets import Audio, Dataset, IterableDataset, load_dataset
 from tqdm import tqdm
 
 from irodori_tts.codec import DACVAECodec
-from irodori_tts.text_normalization import normalize_text
+from irodori_tts.text_normalization import normalize_text, normalize_v4_text
 
 
 def _coerce_text(value: Any) -> str:
@@ -180,6 +180,7 @@ class _PreparedItem:
     idx: int
     status: str  # "ok", "skip", "error"
     text: str | None = None
+    caption: str | list[str] | None = None
     voice_captions: list[str] | None = None
     style_captions: list[str] | None = None
     wav: torch.Tensor | None = None
@@ -200,10 +201,33 @@ def _prepare_example(
     try:
         text = _coerce_text(sample.get(args.text_column, ""))
         if args.text_normalize:
-            text = normalize_text(text, preserve_tags=True)
+            text = (
+                normalize_v4_text(text)
+                if args.model_family == "v4"
+                else normalize_text(text, preserve_tags=True)
+            )
         text = text.strip()
 
-        captions = {}
+        captions: dict[str, Any] = {}
+        caption_column = getattr(args, "caption_column", None)
+        if caption_column is not None:
+            raw_caption = sample.get(caption_column)
+            if raw_caption is not None and raw_caption != [] and raw_caption != "":
+                if isinstance(raw_caption, str):
+                    stripped = raw_caption.strip()
+                    if stripped:
+                        captions["caption"] = stripped
+                elif isinstance(raw_caption, list) and all(
+                    isinstance(v, str) and v.strip() for v in raw_caption
+                ):
+                    captions["caption"] = [v.strip() for v in raw_caption]
+                else:
+                    return _PreparedItem(
+                        idx=idx,
+                        status="error",
+                        skip_reason=_INVALID_CAPTIONS,
+                        error=f"{caption_column} must be a nonempty string or an array of nonempty strings (or null / empty)",
+                    )
         for key, column in (
             ("voice_captions", args.voice_caption_column),
             ("style_captions", args.style_caption_column),
@@ -536,7 +560,11 @@ def _run_worker(
         raise ValueError(f"audio column '{args.audio_column}' not found: {ds.column_names}")
     if args.text_column not in ds.column_names:
         raise ValueError(f"text column '{args.text_column}' not found: {ds.column_names}")
-    for column in (args.voice_caption_column, args.style_caption_column):
+    for column in (
+        getattr(args, "caption_column", None),
+        args.voice_caption_column,
+        args.style_caption_column,
+    ):
         if column is not None and column not in ds.column_names:
             raise ValueError(f"Caption column {column!r} not found")
     if args.speaker_columns:
@@ -550,16 +578,6 @@ def _run_worker(
         ds = ds.cast_column(args.audio_column, Audio(sampling_rate=args.target_sample_rate))
     else:
         ds = ds.cast_column(args.audio_column, Audio())
-
-    if args.normalize_db is not None:
-        try:
-            from audiotools import AudioSignal
-
-            del AudioSignal
-        except Exception as exc:
-            raise RuntimeError(
-                "--normalize-db requires audiotools. Install audiotools or set --normalize-db none."
-            ) from exc
 
     codec = DACVAECodec.load(
         repo_id=args.codec_repo,
@@ -699,6 +717,8 @@ def _run_worker(
             "latent_path": latent_rel,
             "num_frames": int(latent.shape[0]),
         }
+        if item.caption is not None:
+            payload["caption"] = item.caption
         if item.voice_captions is not None:
             payload["voice_captions"] = item.voice_captions
         if item.style_captions is not None:
@@ -801,6 +821,12 @@ def main() -> None:
     parser.add_argument("--audio-column", required=True, help="Audio column name")
     parser.add_argument("--text-column", required=True, help="Text column name")
     parser.add_argument(
+        "--model-family",
+        choices=("v4", "v5"),
+        default="v5",
+        help="Use the text normalization of the target model (v4 includes v4.1).",
+    )
+    parser.add_argument(
         "--text-normalize",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -808,6 +834,11 @@ def main() -> None:
             "Apply irodori_tts text normalization before writing manifest text. "
             "Use --no-text-normalize to keep raw text."
         ),
+    )
+    parser.add_argument(
+        "--caption-column",
+        default=None,
+        help="Optional single-caption column name for v4.1 manifests (string or list of strings per row).",
     )
     parser.add_argument(
         "--voice-caption-column",

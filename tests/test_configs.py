@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import asdict, fields
+from fnmatch import fnmatch
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +15,7 @@ import yaml
 
 import train
 from irodori_tts.checkpoint import LoadedCheckpoint
-from irodori_tts.config import ModelConfig, SamplingConfig, TrainConfig
+from irodori_tts.config import ModelConfig, SamplingConfig, TrainConfig, V4ModelConfig
 from irodori_tts.lora import LORA_TARGET_PRESETS
 from irodori_tts.training import checkpoint_init
 from irodori_tts.training.distributed import DistributedContext
@@ -32,6 +33,27 @@ RF, DURATION, MEANFLOW, LORA, SPEAKER_INVERSION = (
 BASE_OF = {RF: None, DURATION: RF, MEANFLOW: DURATION, LORA: DURATION, SPEAKER_INVERSION: DURATION}
 # Model settings that the recipes differ in; every other one is the architecture.
 RECIPE_MODEL_FIELDS = {"use_duration_predictor", "flow_parameterization"}
+# The v4.1 recipes: the v4.1 model config in the model section, current train settings.
+V4_RF, V4_LORA, V4_SPEAKER_INVERSION = (
+    "train_v4_small.yaml",
+    "train_v4_small_lora.yaml",
+    "train_v4_small_speaker_inversion.yaml",
+)
+V4_BASE_OF = {V4_RF: None, V4_LORA: V4_RF, V4_SPEAKER_INVERSION: V4_RF}
+
+
+def recipe_names():
+    """The YAML files of configs/ except the machine-local ones that .gitignore excludes."""
+    patterns = [
+        line.removeprefix("configs/")
+        for line in (CONFIG_DIR.parent / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if line.startswith("configs/")
+    ]
+    return {
+        path.name
+        for path in CONFIG_DIR.glob("*.yaml")
+        if not any(fnmatch(path.name, pattern) for pattern in patterns)
+    }
 
 
 def load(name):
@@ -100,7 +122,7 @@ class ReleaseConfigTests(unittest.TestCase):
         return self.start(name, "--init-checkpoint", "base.pt", base_model=base_model)
 
     def test_every_config_is_covered(self):
-        self.assertEqual({path.name for path in CONFIG_DIR.glob("*.yaml")}, set(BASE_OF))
+        self.assertEqual(recipe_names(), set(BASE_OF) | set(V4_BASE_OF))
         self.assertEqual(list(CONFIG_DIR.glob("*.yml")), [])
 
     def test_configs_start_a_run_of_their_mode(self):
@@ -194,3 +216,60 @@ class ReleaseConfigTests(unittest.TestCase):
 
     def test_lora_example_uses_a_preset(self):
         self.assertIn(load(LORA)["train"]["lora_target_modules"], LORA_TARGET_PRESETS)
+
+
+class V4RecipeConfigTests(unittest.TestCase):
+    """The v4.1 recipes start a run of their mode with the current code."""
+
+    setUp = ReleaseConfigTests.setUp
+    start = ReleaseConfigTests.start
+
+    def test_v4_configs_start_a_run_of_their_mode(self):
+        base_model = V4ModelConfig(**load(V4_RF)["model"])
+        modes = {
+            V4_RF: (False, False),
+            V4_LORA: (True, False),
+            V4_SPEAKER_INVERSION: (False, True),
+        }
+        for name, (lora, speaker_inversion) in modes.items():
+            with self.subTest(config=name):
+                if V4_BASE_OF[name] is None:
+                    model_cfg, train_cfg = self.start(name)
+                else:
+                    model_cfg, train_cfg = self.start(
+                        name, "--init-checkpoint", "base.safetensors", base_model=base_model
+                    )
+                self.assertIsInstance(model_cfg, V4ModelConfig)
+                self.assertEqual(model_cfg, base_model)
+                # v4.1 trains its Duration Predictor jointly with the RF objective.
+                self.assertEqual(train_cfg.train_mode, "rf")
+                self.assertTrue(model_cfg.use_duration_predictor)
+                self.assertEqual(train_cfg.lora_enabled, lora)
+                self.assertEqual(train_cfg.speaker_inversion_enabled, speaker_inversion)
+                self.assertEqual(train_cfg.sampling.full_probability, 1.0)
+                self.assertEqual(train_cfg.sampling.max_clip_frames, 750)
+
+    def test_v4_configs_use_only_current_settings(self):
+        sections = {
+            "model": {field.name for field in fields(V4ModelConfig)},
+            "train": {field.name for field in fields(TrainConfig)} - {"sampling"},
+            "sampling": {field.name for field in fields(SamplingConfig)},
+        }
+        reference = load(V4_RF)["model"]
+        for name in V4_BASE_OF:
+            with self.subTest(config=name):
+                config = load(name)
+                self.assertEqual(set(config), set(sections))
+                for section, known in sections.items():
+                    self.assertEqual(set(config[section]) - known, set(), section)
+                self.assertEqual(config["model"], reference)
+                train_section = config["train"]
+                self.assertFalse(train_section["wandb_enabled"])
+                for key in ("wandb_project", "wandb_entity", "wandb_run_name"):
+                    self.assertIsNone(train_section[key], key)
+                self.assertNotIn("manifest_path", train_section)
+
+    def test_v4_base_must_be_v4_weights(self):
+        v5_model = ModelConfig(**load(RF)["model"])
+        with self.assertRaisesRegex(ValueError, "v4.1 model config starts from v4.1 weights"):
+            self.start(V4_LORA, "--init-checkpoint", "v5.pt", base_model=v5_model)

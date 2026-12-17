@@ -2,6 +2,9 @@
 
 A new run starts from pretrained text backbones alone, or from a base checkpoint: the file
 given with ``--init-checkpoint``, or the base that a resumed LoRA adapter recorded.
+
+A run of a v4.1 model config starts from v4.1 weights under their own names; v4.1 weights
+can also initialize a v5 model for RF training (see :mod:`irodori_tts.initialization`).
 """
 
 from __future__ import annotations
@@ -13,11 +16,14 @@ from typing import Any, cast
 import torch
 
 from irodori_tts.checkpoint import (
+    InferenceDefaults,
     LoadedCheckpoint,
     check_model_config_compatibility,
     normalize_checkpoint_path,
+    read_model_config,
 )
-from irodori_tts.config import ModelConfig
+from irodori_tts.codec import FRAMES_PER_SECOND
+from irodori_tts.config import AnyModelConfig, V4ModelConfig
 from irodori_tts.initialization import (
     initialize,
     initialize_control_token_rows,
@@ -25,6 +31,7 @@ from irodori_tts.initialization import (
     read_source_model_config,
 )
 from irodori_tts.lora import resolve_lora_modules_to_save, train_config_uses_lora
+from irodori_tts.speaker_inversion import speaker_token_limit
 from irodori_tts.tokenizer import PretrainedTextTokenizer
 from irodori_tts.training.cli import RunConfig
 
@@ -63,7 +70,7 @@ def load_run_base(run: RunConfig) -> RunBase | None:
     into this base afterwards: ``convert_checkpoint_to_safetensors.py`` requires a v5 RF
     base without a Duration Predictor that the adapter's model lacks, and a predictor that
     only the adapter's model has must be saved with the adapter. Speaker Inversion saves
-    the embedding alone, so it needs the v5 model the embedding will be used with, and
+    the embedding alone, so it needs the model the embedding will be used with, and
     may not add a Duration Predictor to it. A resumed MeanFlow distillation reloads its
     teacher as a v5 model.
     """
@@ -71,6 +78,24 @@ def load_run_base(run: RunConfig) -> RunBase | None:
     if path is None:
         return None
     checkpoint = load_base_checkpoint(path)
+    v4 = isinstance(run.model_cfg, V4ModelConfig)
+    if run.train_cfg.speaker_inversion_enabled:
+        # Only the base checkpoint determines whether inference can use the learned tokens.
+        defaults = InferenceDefaults.from_train_config(checkpoint.train_config, v4=v4)
+        limit = speaker_token_limit(
+            ref_max_seconds=defaults.max_ref_seconds,
+            frames_per_second=FRAMES_PER_SECOND,
+            speaker_patch_size=run.model_cfg.speaker_patch_size,
+            complete_patches_only=v4,
+        )
+        if limit is not None and run.train_cfg.speaker_inversion_tokens > limit:
+            raise ValueError(
+                f"speaker_inversion_tokens={run.train_cfg.speaker_inversion_tokens} exceeds "
+                f"the speaker token limit of {path} ({limit})."
+            )
+    if v4:
+        _check_v4_run_base(run, path, checkpoint)
+        return RunBase(path, checkpoint)
     uses_lora = train_config_uses_lora(run.train_cfg)
     distills = run.train_cfg.train_mode == "meanflow_distill"
     if not (uses_lora or distills or run.train_cfg.speaker_inversion_enabled):
@@ -137,6 +162,46 @@ def load_run_base(run: RunConfig) -> RunBase | None:
     return RunBase(path, checkpoint)
 
 
+def _check_v4_run_base(run: RunConfig, path: Path, checkpoint: LoadedCheckpoint) -> None:
+    """
+    v4 系の学習設定と基準チェックポイントの互換性を検証する。
+
+    v4 系の学習は同じ系列の重みから始める。
+    学習後も同じ基準モデルで話者埋め込みを使うため、Duration Predictor の有無も揃える。
+    LoRA に Duration Predictor の重みを含める場合は、基準モデルにない層を追加できる。
+
+    Args:
+        run (RunConfig): 学習の構成
+        path (Path): 基準チェックポイントのパス
+        checkpoint (LoadedCheckpoint): 読み込んだ基準チェックポイント
+
+    Raises:
+        ValueError: 基準チェックポイントが v4.1 の重みでない場合、または結果を基準へ戻せない構成の場合
+    """
+
+    source_cfg = read_model_config(checkpoint.model_config)
+    if not isinstance(source_cfg, V4ModelConfig):
+        raise ValueError(
+            f"A v4.1 model config starts from v4.1 weights, but {path} holds a v5 model. Use a "
+            "v5 model config to continue from v5 weights."
+        )
+    train_cfg = run.train_cfg
+    uses_adapter = train_config_uses_lora(train_cfg) or train_cfg.speaker_inversion_enabled
+    if uses_adapter and source_cfg.use_duration_predictor != run.model_cfg.use_duration_predictor:
+        if train_config_uses_lora(train_cfg) and run.model_cfg.use_duration_predictor:
+            saved = resolve_lora_modules_to_save(
+                train_cfg.lora_modules_to_save, use_duration_predictor=True
+            )
+            if "duration_predictor" in (saved or []):
+                return
+        raise ValueError(
+            f"model.use_duration_predictor={run.model_cfg.use_duration_predictor} differs from "
+            f"the base checkpoint {path} ({source_cfg.use_duration_predictor}); the trained "
+            "adapter or embedding could not be used with its base. Set it to match the base "
+            "checkpoint."
+        )
+
+
 def resolve_special_token_init(
     mapping: dict[str, list[str]] | None,
     special_tokens: tuple[str, ...],
@@ -180,7 +245,7 @@ def resolve_special_token_init(
 def apply_base_initialization(
     raw_model: torch.nn.Module,
     *,
-    model_cfg: ModelConfig,
+    model_cfg: AnyModelConfig,
     base_init: dict[str, Any] | None,
     is_main_process: bool,
     reset_duration: bool = False,
@@ -237,6 +302,20 @@ def apply_base_initialization(
     if preloaded_checkpoint is None:
         raise ValueError("base_init requires the loaded base checkpoint (preloaded_checkpoint).")
     base = preloaded_checkpoint
+    if isinstance(model_cfg, V4ModelConfig):
+        # A v4 run uses the original tensor names.
+        check_model_config_compatibility(init_path, read_model_config(base.model_config), model_cfg)
+        audit = initialize(
+            raw_model,
+            {"model": base.state, "model_config": base.model_config},
+            reset_duration=reset_duration,
+        )
+        raw_model.initialization_audit = audit
+        if is_main_process:
+            print(
+                f"Checkpoint load: copied={len(audit['copied'])} fresh={len(audit['fresh'])} discarded={len(audit['discarded'])}"
+            )
+        return
     source_cfg, _ = read_source_model_config(base.model_config)
     if (
         source_cfg.text_special_tokens_resolved != model_cfg.text_special_tokens_resolved

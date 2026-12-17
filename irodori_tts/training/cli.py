@@ -4,6 +4,9 @@ The YAML config supplies the ``model``, ``train`` and ``sampling`` sections; an 
 given on the command line replaces one ``train`` key; ``--resume`` adds the configs stored
 in the checkpoint. The result is a :class:`RunConfig`, still unchecked: see
 :mod:`irodori_tts.training.config_checks`.
+
+The ``model`` section holds a v5 model config, or the model config of a v4.1 model
+(``configs/train_v4_small*.yaml``), told apart by its keys.
 """
 
 from __future__ import annotations
@@ -17,11 +20,12 @@ import torch
 
 from irodori_tts.checkpoint import load_torch_payload
 from irodori_tts.config import (
-    ModelConfig,
+    AnyModelConfig,
     SamplingConfig,
     TrainConfig,
     load_config_yaml,
     merge_dataclass_overrides,
+    merge_model_config_overrides,
 )
 from irodori_tts.lora import (
     LORA_BIAS_MODES,
@@ -155,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--weight-decay", type=float, default=None)
-    parser.add_argument("--optimizer", choices=["adamw", "muon"], default=None)
+    parser.add_argument("--optimizer", choices=["adamw", "radam", "muon"], default=None)
     parser.add_argument("--adam-beta1", type=float, default=None)
     parser.add_argument("--adam-beta2", type=float, default=None)
     parser.add_argument("--adam-eps", type=float, default=None)
@@ -182,6 +186,19 @@ def build_parser() -> argparse.ArgumentParser:
             "and the sampled target length is drawn from [min, max]."
         ),
     )
+    parser.add_argument(
+        "--max-caption-len",
+        type=int,
+        default=None,
+        help="Token limit of the caption of a v4.1 model; longer captions are an error.",
+    )
+    parser.add_argument(
+        "--caption-condition-dropout",
+        type=float,
+        default=None,
+        help="Probability of dropping the caption of a v4.1 model during training.",
+    )
+    parser.add_argument("--duration-caption-dropout", type=float, default=None)
     parser.add_argument("--duration-loss-weight", type=float, default=None)
     parser.add_argument("--duration-speaker-dropout", type=float, default=None)
     parser.add_argument("--duration-voice-dropout", type=float, default=None)
@@ -384,7 +401,7 @@ class ResumeCheckpoint:
 class RunConfig:
     """What a run was asked to do."""
 
-    model_cfg: ModelConfig
+    model_cfg: AnyModelConfig
     train_cfg: TrainConfig
     # Path given with --init-checkpoint (weights only; optimizer and step start fresh).
     init_checkpoint: str | None
@@ -433,7 +450,7 @@ def load_run_config(args: argparse.Namespace, *, is_main_process: bool) -> RunCo
         raise ValueError(f"Unknown top-level config keys: {unknown_root}")
     if is_main_process:
         print(f"Loaded config: {args.config}")
-    model_cfg = merge_dataclass_overrides(ModelConfig(), exp_cfg.get("model"), section="model")
+    model_cfg = merge_model_config_overrides(exp_cfg.get("model"), section="model")
     train_section = exp_cfg.get("train")
     if isinstance(train_section, dict) and "sampling" in train_section:
         raise ValueError("Set sampling in the top-level 'sampling' section, not in 'train'.")

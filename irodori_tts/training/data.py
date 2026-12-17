@@ -15,8 +15,8 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
 from irodori_tts.codec import FRAMES_PER_SECOND
-from irodori_tts.config import ModelConfig, TrainConfig
-from irodori_tts.dataset import LatentTextDataset, ManifestIndex, TTSCollator
+from irodori_tts.config import AnyModelConfig, TrainConfig, V4ModelConfig
+from irodori_tts.dataset import LatentTextDataset, ManifestIndex, TTSCollator, V4LatentTextDataset
 from irodori_tts.tokenizer import PretrainedTextTokenizer
 from irodori_tts.training.checkpoints import DATALOADER_STATE_KEY
 from irodori_tts.training.distributed import DistributedContext
@@ -384,7 +384,7 @@ def _build_length_grouped_sampler(
 
 
 def build_training_data(
-    model_cfg: ModelConfig,
+    model_cfg: AnyModelConfig,
     train_cfg: TrainConfig,
     tokenizer: PretrainedTextTokenizer,
     dist_ctx: DistributedContext,
@@ -394,7 +394,11 @@ def build_training_data(
     The training loader is a ``StatefulDataLoader`` whose position is saved in checkpoints.
     Its order comes from the length-bucket sampler when enabled, else from a distributed
     sampler (DDP) or the loader's own seeded shuffle.
+
+    A v4.1 model reads the single ``caption`` of a v4.1 manifest. Speaker Inversion reads no
+    reference audio: the learned embedding is the speaker of every row.
     """
+    v4 = isinstance(model_cfg, V4ModelConfig)
     is_main_process = dist_ctx.is_main_process
     distributed = dist_ctx.distributed
     device = dist_ctx.device
@@ -413,7 +417,8 @@ def build_training_data(
             if train
             else {}
         )
-        return LatentTextDataset(
+        dataset = V4LatentTextDataset if v4 else LatentTextDataset
+        return dataset(
             manifest_path=train_cfg.manifest_path,
             sampling=train_cfg.sampling,
             duration_only=train_cfg.train_mode == "duration_only",
@@ -423,6 +428,7 @@ def build_training_data(
             manifest_index=manifest_index,
             ref_min_frames=ref_min_frames,
             ref_max_frames=ref_max_frames,
+            enable_speaker_condition=not train_cfg.speaker_inversion_enabled,
             **augmentation,
         )
 
@@ -462,6 +468,7 @@ def build_training_data(
         include_untagged_text=(
             train_cfg.train_mode == "meanflow_distill" and train_cfg.meanflow_needs_untagged_text
         ),
+        v4_max_caption_len=train_cfg.max_caption_len if v4 else None,
     )
 
     train_sampler = None

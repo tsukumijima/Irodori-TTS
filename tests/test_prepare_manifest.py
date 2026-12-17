@@ -108,6 +108,7 @@ class PrepareManifestTests(unittest.TestCase):
                     text_column="text",
                     audio_column="audio",
                     text_normalize=enabled,
+                    model_family="v5",
                     speaker_columns=[],
                     min_sample_rate=0,
                     max_seconds=None,

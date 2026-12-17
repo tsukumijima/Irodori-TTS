@@ -21,7 +21,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from irodori_tts.config import ModelConfig, TrainConfig, dump_configs
+from irodori_tts.config import AnyModelConfig, TrainConfig, dump_configs
 from irodori_tts.lora import (
     LORA_METADATA_NAME,
     LORA_TRAINER_STATE_NAME,
@@ -93,7 +93,7 @@ def save_checkpoint(
     optimizer: torch.optim.Optimizer,
     scheduler,
     step: int,
-    model_cfg: ModelConfig,
+    model_cfg: AnyModelConfig,
     train_cfg: TrainConfig,
     *,
     base_init: dict[str, Any] | None = None,

@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from irodori_tts.config import ModelConfig, TrainConfig
+from irodori_tts.config import AnyModelConfig, TrainConfig, V4ModelConfig
 from irodori_tts.optim import current_lr, current_pretrained_text_encoder_lr
 from irodori_tts.progress import TrainProgress
 from irodori_tts.training.checkpoints import (
@@ -117,7 +117,7 @@ class Trainer:
     def __init__(
         self,
         *,
-        model_cfg: ModelConfig,
+        model_cfg: AnyModelConfig,
         train_cfg: TrainConfig,
         training_model: TrainingModel,
         optimizer,
@@ -154,6 +154,7 @@ class Trainer:
             use_bf16=train_cfg.precision == "bf16",
             use_duration_predictor=self.raw_model.cfg.use_duration_predictor,
             teacher=self.teacher,
+            v4=isinstance(model_cfg, V4ModelConfig),
         )
         self.accum_steps = int(train_cfg.gradient_accumulation_steps)
         self.global_batch_size = train_cfg.batch_size * dist_ctx.world_size * self.accum_steps

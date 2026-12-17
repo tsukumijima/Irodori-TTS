@@ -21,6 +21,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from irodori_tts.checkpoint import check_model_config_compatibility, read_v5_model_config
 from irodori_tts.config import TrainConfig
+from irodori_tts.duration_predictor import DurationPredictor
 from irodori_tts.duration_units import bracket_token_codes
 from irodori_tts.lora import (
     apply_lora,
@@ -336,9 +337,11 @@ def build_training_model(
         pretrained_backbone_config=backbone_config,
         load_pretrained_backbone_weights=load_backbone_weights,
     ).to(device)
-    if model_cfg.use_duration_predictor:
+    duration_predictor = raw_model.duration_predictor
+    if isinstance(duration_predictor, DurationPredictor):
         # A fresh predictor needs the table; resume and MeanFlow load the saved one.
-        raw_model.duration_predictor.set_bracket_codes(
+        # (The v4.1 Duration Predictor has no tag or bracket handling.)
+        duration_predictor.set_bracket_codes(
             bracket_token_codes(tokenizer.tokenizer, model_cfg.text_vocab_size_resolved)
         )
     raw_model, base_init = _initialize_weights(
@@ -450,10 +453,19 @@ def restore_resume_state(
     epoch.
     """
     payload = resume.payload
-    if resume.train_config["sampling"] != asdict(train_cfg.sampling):
-        raise ValueError("Resume sampling configuration mismatch")
+    saved_sampling = resume.train_config.get("sampling")
+    if saved_sampling is not None:
+        if saved_sampling != asdict(train_cfg.sampling):
+            raise ValueError("Resume sampling configuration mismatch")
+    elif "max_latent_steps" in resume.train_config:
+        # v4 stored the clip limit in the train config.
+        if int(resume.train_config["max_latent_steps"]) != int(train_cfg.sampling.max_clip_frames):
+            raise ValueError("Resume sampling configuration mismatch")
     # The restored loader position counts reads of the repeated dataset.
-    if resume.train_config["length_repeat"] != train_cfg.length_repeat:
+    # Both None and [] mean no repetition in a v4 run.
+    saved_length_repeat = resume.train_config.get("length_repeat") or []
+    current_length_repeat = train_cfg.length_repeat or []
+    if saved_length_repeat != current_length_repeat:
         raise ValueError("Resume objective mismatch: length_repeat")
     if not train_config_uses_lora(train_cfg):
         training_model.raw_model.load_state_dict(payload["model"])

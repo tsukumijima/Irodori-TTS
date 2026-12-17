@@ -91,6 +91,9 @@ OPTION_FIELDS = {
     "--lora-modules-to-save": "lora_modules_to_save",
     "--seed": "seed",
     "--ddp-find-unused-parameters": "ddp_find_unused_parameters",
+    "--max-caption-len": "max_caption_len",
+    "--caption-condition-dropout": "caption_condition_dropout",
+    "--duration-caption-dropout": "duration_caption_dropout",
     "--manifest-metadata-path": "manifest_metadata_path",
     "--manifest-label-filter": "manifest_label_filter",
 }
@@ -102,6 +105,8 @@ OPTION_REQUIREMENTS = {
     "--speaker-inversion": {"options": ["--init-checkpoint"]},
     "--lora": {"options": ["--init-checkpoint"]},
     "--valid-ratio": {"train": {"valid_every": 5}},
+    # The reference length range must stay ordered.
+    "--ref-max-seconds": {"train": {"ref_min_seconds": 0.1}},
     # On another device train.py falls back to fp32 whatever was asked for.
     "--precision": {"device": "cuda"},
 }

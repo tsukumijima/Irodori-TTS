@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from irodori_tts.config import ModelConfig, TrainConfig, dump_configs
+from irodori_tts.config import AnyModelConfig, TrainConfig, dump_configs
 from irodori_tts.lora import train_config_uses_lora
 from irodori_tts.progress import TrainProgress
 from irodori_tts.training.checkpoint_init import load_run_base
@@ -48,7 +48,7 @@ def set_seed(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
-def init_wandb(model_cfg: ModelConfig, train_cfg: TrainConfig, output_dir: Path):
+def init_wandb(model_cfg: AnyModelConfig, train_cfg: TrainConfig, output_dir: Path):
     """Start the Weights & Biases run of the main process."""
     try:
         import wandb

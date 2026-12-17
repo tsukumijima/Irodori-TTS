@@ -5,7 +5,10 @@ import unittest
 from pathlib import Path
 
 import torch
+from safetensors.torch import save_file
 
+from irodori_tts.checkpoint import build_export_config, build_export_metadata
+from irodori_tts.codec import FRAMES_PER_SECOND
 from irodori_tts.config import TrainConfig
 from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.training.checkpoint_init import load_run_base
@@ -19,6 +22,7 @@ from tests.support import (
     save_v41_checkpoint,
     tiny_config,
     tiny_model,
+    tiny_v4_model,
 )
 
 
@@ -67,6 +71,34 @@ class SpeakerInversionBaseTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
+
+    def test_training_respects_the_base_reference_capacity(self):
+        # A partial final patch contributes a token only on v5.
+        frames = 9
+        base = self.root / "base.safetensors"
+        for model in (tiny_v4_model(), tiny_model()):
+            config = build_export_config(model.cfg, {"ref_max_seconds": frames / FRAMES_PER_SECOND})
+            save_file(model.state_dict(), str(base), metadata=build_export_metadata(config, None))
+            _, mask = model.encode_speaker_condition(
+                torch.randn(1, frames, model.cfg.latent_dim),
+                torch.ones(1, frames, dtype=torch.bool),
+            )
+            capacity = int(mask.sum())
+            for tokens in (capacity, capacity + 1):
+                run = RunConfig(
+                    model_cfg=model.cfg,
+                    train_cfg=TrainConfig(
+                        speaker_inversion_enabled=True, speaker_inversion_tokens=tokens
+                    ),
+                    init_checkpoint=str(base),
+                    resume=None,
+                    optimizer_explicit=False,
+                )
+                if tokens == capacity:
+                    load_run_base(run)
+                else:
+                    with self.assertRaises(ValueError):
+                        load_run_base(run)
 
     def test_speaker_inversion_refuses_the_v41_weights(self):
         def start(base, **model):
