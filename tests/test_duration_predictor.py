@@ -31,6 +31,7 @@ from tests.support import (
     tiny_model,
 )
 
+
 SPECIAL = TINY_SPECIAL_TOKENS  # IDs 32..35, after the base vocabulary.
 
 

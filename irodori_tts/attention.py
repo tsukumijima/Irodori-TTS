@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+
 try:  # optional dependency: flash_attn_3 prebuilt wheel installs this module
     from flash_attn_interface import flash_attn_varlen_func as _fa3_varlen_func
 except Exception:  # pragma: no cover - flash_attn_3 not installed

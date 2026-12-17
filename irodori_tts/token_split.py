@@ -32,6 +32,7 @@ import re
 
 from .text_normalization import ANNOTATION_TAG_PATTERN
 
+
 SPLIT_TOKENIZER_REPO = "sbintuitions/modernbert-ja-310m"
 SCORE_THRESHOLD = -13.0
 MIN_SPLIT_CHARS = 4

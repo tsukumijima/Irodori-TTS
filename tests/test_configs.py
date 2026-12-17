@@ -19,6 +19,7 @@ from irodori_tts.lora import LORA_TARGET_PRESETS
 from irodori_tts.training import checkpoint_init
 from irodori_tts.training.distributed import DistributedContext
 
+
 CONFIG_DIR = Path(train.__file__).parent / "configs"
 RF, DURATION, MEANFLOW, LORA, SPEAKER_INVERSION = (
     "train_v5_small.yaml",

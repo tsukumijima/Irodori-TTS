@@ -13,6 +13,7 @@ import torch
 from irodori_tts.config import TrainConfig
 from irodori_tts.training.data import move_batch_to_device
 
+
 # Counters of :func:`condition_usage_totals`, in tensor order.
 CONDITION_USAGE_KEYS = (
     "voice_missing",

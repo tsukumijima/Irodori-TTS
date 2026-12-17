@@ -7,6 +7,7 @@ from typing import Any
 
 from .guidance import CfgGuidance
 
+
 # Scoped style tags of the v5 text vocabulary, appended after the backbone vocabulary in this order.
 V5_TEXT_SPECIAL_TOKENS = (
     "<whisper>",

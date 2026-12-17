@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import torch
 
+
 # Every combination of the three conditions a row can have; a row counts in each group it
 # belongs to. Three sums per group: loss, absolute frame error, rows.
 

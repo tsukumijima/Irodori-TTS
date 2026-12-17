@@ -19,6 +19,7 @@ from irodori_tts.training.duration_metrics import (
 )
 from irodori_tts.training.step import StepContext
 
+
 # Entries of :func:`window_sampling_totals`.
 WINDOW_SAMPLING_TOTAL_SIZE = 6
 

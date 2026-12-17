@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+
 # Guidance scale of the transcript's tags when a request does not set one.
 DEFAULT_TAG_SCALE = 5.0
 

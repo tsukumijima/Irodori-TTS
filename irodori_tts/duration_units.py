@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 import torch
 
+
 # Bit flags of a token string's bracket characters.
 BRACKET_OPEN = 1  # contains "["
 BRACKET_CLOSE_FIRST = 2  # its first bracket character is "]"

@@ -16,6 +16,7 @@ import torch
 
 from irodori_tts.config import TrainConfig
 
+
 # Top-level modules of the DiT: what MeanFlow distillation trains.
 MEANFLOW_TRAINABLE_PREFIXES = (
     "cond_module.",

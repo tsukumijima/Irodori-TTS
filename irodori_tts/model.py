@@ -33,6 +33,7 @@ from .layers import (
 )
 from .speaker_inversion import SpeakerInversionEmbedding
 
+
 # Projected keys and values of the condition contexts, one tuple per diffusion block
 # (see JointAttention.project_context).
 ContextKV = list[tuple[torch.Tensor, ...]]

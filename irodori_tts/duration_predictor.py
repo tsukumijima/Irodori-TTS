@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from .duration_units import DurationTokenLayout, build_duration_token_layout
 from .layers import RMSNorm, SwiGLU
 
+
 # Largest |log| rate a duration scope tag can apply to its tokens.
 DURATION_MAX_LOG_RATE = 3.0
 

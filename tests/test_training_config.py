@@ -26,6 +26,7 @@ from irodori_tts.training.config_checks import (
 from irodori_tts.training.distributed import DistributedContext
 from tests.support import save_v41_checkpoint, tiny_model
 
+
 # Every train.py option that overrides the config, and the TrainConfig field it sets
 # (a --flag / --no-flag pair is listed once).
 OPTION_FIELDS = {

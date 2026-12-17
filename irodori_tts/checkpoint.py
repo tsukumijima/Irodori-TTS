@@ -40,6 +40,7 @@ from .model import TextToLatentRFDiT
 from .quantization import parse_quantization_metadata, unflatten_quantized_state_dict
 from .tokenizer import PretrainedTextTokenizer
 
+
 # Header fields of an exported checkpoint.
 SAFETENSORS_CONFIG_KEY = "config_json"
 SAFETENSORS_TEXT_ENCODER_CONFIG_KEY = "text_encoder_config_json"

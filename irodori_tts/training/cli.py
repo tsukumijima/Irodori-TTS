@@ -29,6 +29,7 @@ from irodori_tts.lora import (
     LORA_TRAINER_STATE_NAME,
 )
 
+
 TRAIN_MODES = {"rf", "duration_only", "meanflow_distill"}
 WANDB_MODES = {"online", "offline", "disabled"}
 

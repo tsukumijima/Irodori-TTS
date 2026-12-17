@@ -82,6 +82,7 @@ class LatentTextDataset(Dataset):
        "voice_captions": ["..."], "style_captions": ["..."], "speaker_id": "..."}
     The last three keys are optional. A row without a caption list has no such condition;
     clips of the same ``speaker_id`` supply the reference audio.
+
     """
 
     def __init__(

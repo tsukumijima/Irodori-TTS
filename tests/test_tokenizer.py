@@ -18,6 +18,7 @@ from irodori_tts.token_split import FORCE_SPLITS, SPLIT_TOKENIZER_REPO
 from irodori_tts.tokenizer import PretrainedTextTokenizer
 from tests.support import save_word_tokenizer, tiny_backbone_config, tiny_config
 
+
 # One token each in the released vocabulary, below the score threshold.
 RARE = ("浦和レッズ", "ゼルダの伝説")
 
@@ -121,11 +122,13 @@ class RareTokenSplitTests(unittest.TestCase):
         )
         self.assertEqual(
             self.pieces(self.split, text),
-            ["<fast>", "浦和", "レッ", "ズ", "</fast>"]
-            + ["[", RARE[1], "▁", RARE[0], "]"]
-            + ["ゼルダ", "の", "伝説", "。"]
-            + ["▁[", "セブンイレブン", "]"]
-            + ["<whisper>", "浦和", "レッ", "ズ", "</whisper>"],
+            [
+                *["<fast>", "浦和", "レッ", "ズ", "</fast>"],
+                *["[", RARE[1], "▁", RARE[0], "]"],
+                *["ゼルダ", "の", "伝説", "。"],
+                *["▁[", "セブンイレブン", "]"],
+                *["<whisper>", "浦和", "レッ", "ズ", "</whisper>"],
+            ],
         )
         # Every [...] span has the tokens of the unsplit tokenizer, also where one token
         # joins the bracket with the character before it.

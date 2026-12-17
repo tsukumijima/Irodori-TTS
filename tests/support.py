@@ -29,6 +29,7 @@ from irodori_tts.duration_units import bracket_token_codes
 from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.training.checkpoints import save_checkpoint
 
+
 # Every model construction loads the tiny backbone; keep the test output readable.
 transformers_logging.disable_progress_bar()
 

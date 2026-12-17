@@ -39,6 +39,7 @@ from tests.support import (
     tiny_t5gemma2_model,
 )
 
+
 # The tiny model has two diffusion blocks, one block per latent encoder and two backbone
 # layers.
 CONDITION_KV = [

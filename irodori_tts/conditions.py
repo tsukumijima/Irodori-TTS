@@ -7,6 +7,7 @@ from dataclasses import dataclass, fields, replace
 
 import torch
 
+
 # Conditions that can be dropped: for classifier-free guidance at inference, per row by
 # condition dropout in training.
 CONDITION_NAMES = ("text", "speaker", "voice", "style")
