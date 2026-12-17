@@ -2,6 +2,7 @@
 
 import copy
 import unittest
+from typing import Any, cast
 
 import torch
 
@@ -75,6 +76,46 @@ class ModelTests(unittest.TestCase):
                     active_grad = getattr(block.attention, projection + active).weight.grad
                     self.assertEqual(masked_grad.abs().max().item(), 0)
                     self.assertGreater(active_grad.abs().max().item(), 0)
+
+    @torch.inference_mode()
+    def test_each_caption_slot_reads_its_own_encoder_and_the_caption_backbone(self):
+        model = tiny_model().eval()
+        b = batch()
+        b["voice_mask"][1] = False
+        cond = model.encode_conditions(b)
+        voice = model.encode_caption("voice", b["voice_ids"], b["voice_mask"])
+        style = model.encode_caption("style", b["style_ids"], b["style_mask"])
+        self.assertTrue(torch.equal(voice, cond.voice))
+        self.assertTrue(torch.equal(style, cond.style))
+        # A fully masked row gives a zero state, not NaN from all-masked attention.
+        self.assertEqual(int(torch.count_nonzero(voice[1])), 0)
+
+        def caption_states():
+            return (
+                model.encode_caption("voice", b["voice_ids"], b["voice_mask"]),
+                model.encode_caption("style", b["style_ids"], b["style_mask"]),
+            )
+
+        # The transcript backbone does not take part in v5 captions.
+        with torch.no_grad():
+            model.pretrained_text_backbone.backbone.embeddings.tok_embeddings.weight.mul_(-1.0)
+        after_text = caption_states()
+        self.assertTrue(torch.equal(after_text[0], voice))
+        self.assertTrue(torch.equal(after_text[1], style))
+        # The style projector changes the style slot only.
+        with torch.no_grad():
+            model.style_encoder.projector.weight.mul_(-1.0)
+        after_style = caption_states()
+        self.assertTrue(torch.equal(after_style[0], voice))
+        self.assertFalse(torch.equal(after_style[1], style))
+        # The caption backbone is shared by both slots.
+        with torch.no_grad():
+            model.pretrained_caption_backbone.backbone.embeddings.tok_embeddings.weight.mul_(-1.0)
+        after_backbone = caption_states()
+        self.assertFalse(torch.equal(after_backbone[0][0], voice[0]))
+        self.assertFalse(torch.equal(after_backbone[1], after_style[1]))
+        with self.assertRaisesRegex(ValueError, "Unknown caption kind"):
+            model.encode_caption(cast(Any, "caption"), b["voice_ids"], b["voice_mask"])
 
     def test_partial_patches_keep_history_and_reference_frames(self):
         values = torch.arange(36, dtype=torch.float32).reshape(1, 9, 4)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from dataclasses import replace
+from typing import Literal
 
 import torch
 import torch.nn as nn
@@ -489,6 +490,41 @@ class TextToLatentRFDiT(nn.Module):
             self._encode_tokens(self.text_encoder, self.pretrained_text_backbone, ids, mask)
         )
 
+    def encode_caption(
+        self, kind: Literal["voice", "style"], ids: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        :meth:`encode_conditions` と同じ手順でキャプションを符号化し、正規化する。
+
+        v5 の voice と style はキャプション用のバックボーンを共有する。
+        voice には `caption_encoder` と `caption_norm` を使う。
+        style には `style_encoder` と `style_norm` を使う。
+        有効なトークンがない行は、Attention で全要素をマスクせず、出力をゼロにする。
+
+        Args:
+            kind (Literal["voice", "style"]): 符号化するキャプションの枠
+            ids (torch.Tensor): トークン ID (B, S)。必要な接頭辞はトークン化の前に付ける
+            mask (torch.Tensor): 有効トークンのマスク (B, S)
+
+        Returns:
+            torch.Tensor: 正規化済みのキャプションの状態 (B, S, caption_dim)
+
+        Raises:
+            ValueError: `kind` が voice と style のどちらでもない場合
+        """
+
+        if kind not in ("voice", "style"):
+            raise ValueError(f"Unknown caption kind: {kind!r}; expected 'voice' or 'style'.")
+        if kind == "voice":
+            return self.caption_norm(
+                self._encode_tokens(
+                    self.caption_encoder, self.pretrained_caption_backbone, ids, mask
+                )
+            )
+        return self.style_norm(
+            self._encode_tokens(self.style_encoder, self.pretrained_caption_backbone, ids, mask)
+        )
+
     def encode_untagged_text(
         self,
         conditions: Conditions,
@@ -590,19 +626,16 @@ class TextToLatentRFDiT(nn.Module):
         Duration Predictor does not use it, and the sampler encodes it separately.
         """
         text = self.encode_text(batch["text_ids"], batch["text_mask"])
-        voice = self._encode_tokens(
-            self.caption_encoder,
-            self.pretrained_caption_backbone,
-            batch["voice_ids"],
-            batch["voice_mask"],
-        )
-        style = self._encode_tokens(
-            self.style_encoder,
-            self.pretrained_caption_backbone,
-            batch["style_ids"],
-            batch["style_mask"],
-        )
-        voice, style = self.caption_norm(voice), self.style_norm(style)
+        voice_mask = batch["voice_mask"]
+        if batch.get("voice_state_override") is not None:
+            voice, voice_mask = batch["voice_state_override"], batch["voice_mask_override"]
+        else:
+            voice = self.encode_caption("voice", batch["voice_ids"], voice_mask)
+        style_mask = batch["style_mask"]
+        if batch.get("style_state_override") is not None:
+            style, style_mask = batch["style_state_override"], batch["style_mask_override"]
+        else:
+            style = self.encode_caption("style", batch["style_ids"], style_mask)
         speaker, speaker_mask = self._encode_speaker(batch, text)
         if include_prefix:
             prefix, prefix_mask, prefix_positions, target_start = self.encode_prefix(
@@ -619,9 +652,9 @@ class TextToLatentRFDiT(nn.Module):
             speaker,
             speaker_mask,
             voice,
-            batch["voice_mask"],
+            voice_mask,
             style,
-            batch["style_mask"],
+            style_mask,
             prefix,
             prefix_mask,
             prefix_positions,
