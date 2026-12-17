@@ -16,15 +16,19 @@ from safetensors.torch import save_file
 import convert_checkpoint_to_safetensors
 import quantize_checkpoint
 from irodori_tts.checkpoint import (
+    V4_MAX_CLIP_FRAMES,
+    InferenceDefaults,
     build_export_config,
+    build_model,
     check_model_config_compatibility,
     load_checkpoint,
+    load_model_in_dtype,
 )
 from irodori_tts.config import ModelConfig, SamplingConfig, TrainConfig
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey
 from irodori_tts.initialization import load_base_checkpoint
 from irodori_tts.training.checkpoints import save_checkpoint
-from tests.support import tiny_config
+from tests.support import roundtrip_checkpoint, save_v41_checkpoint, tiny_config, tiny_model
 
 
 class CheckpointFormatTests(unittest.TestCase):
@@ -172,6 +176,57 @@ class CheckpointFormatTests(unittest.TestCase):
         self.assertEqual(loaded.train_config["sampling"], asdict(train_cfg.sampling))
         exported = build_export_config(ModelConfig(), loaded.train_config)
         self.assertEqual(exported["sampling"], asdict(train_cfg.sampling))
+
+    def test_model_is_loaded_in_the_requested_dtype_with_the_limits_of_its_family(self):
+        torch.manual_seed(3)
+        v5_path = self.root / "v5.safetensors"
+        roundtrip_checkpoint(tiny_model(), v5_path)
+        v4_path = self.root / "v4.safetensors"
+        save_v41_checkpoint(v4_path)
+        for path, v4 in ((v5_path, False), (v4_path, True)):
+            with self.subTest(v4=v4):
+                model, defaults = load_model_in_dtype(path, device="cpu", dtype=torch.bfloat16)
+                self.assertEqual(model.is_v4, v4)
+                self.assertFalse(model.training)
+                stored = build_model(load_checkpoint(path)).to(dtype=torch.bfloat16).state_dict()
+                loaded = model.state_dict()
+                self.assertEqual(loaded.keys(), stored.keys())
+                for name, value in loaded.items():
+                    self.assertTrue(torch.equal(value, stored[name]), name)
+                    if value.is_floating_point():
+                        self.assertEqual(value.dtype, torch.bfloat16, name)
+                self.assertEqual(
+                    defaults,
+                    InferenceDefaults.from_train_config(load_checkpoint(path).train_config, v4=v4),
+                )
+                # A v4.1 checkpoint generates at most the v4.1 clip in one pass.
+                self.assertEqual(defaults.max_clip_frames == V4_MAX_CLIP_FRAMES, v4)
+
+    def test_load_model_in_dtype_supports_int8_quantized_checkpoint(self):
+        exported = self.root / "exported.safetensors"
+        quantized = self.root / "quantized.safetensors"
+        roundtrip_checkpoint(tiny_model(), exported)
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "quantize_checkpoint.py",
+                str(exported),
+                "--output",
+                str(quantized),
+                "--quantization",
+                "int8-weight-only",
+            ],
+        ):
+            quantize_checkpoint.main()
+        model, defaults = load_model_in_dtype(
+            quantized, device=torch.device("cpu"), dtype=torch.bfloat16
+        )
+        self.assertFalse(model.training)
+        self.assertGreater(defaults.max_clip_frames, 0)
+        for name, param in model.named_parameters():
+            if param.is_floating_point():
+                self.assertEqual(param.dtype, torch.bfloat16, name)
 
 
 class ModelCompatibilityTests(unittest.TestCase):

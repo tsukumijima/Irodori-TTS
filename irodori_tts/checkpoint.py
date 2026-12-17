@@ -42,6 +42,7 @@ from .config import (
     is_v4_model_config_keys,
     merge_dataclass_overrides,
 )
+from .devices import move_module
 from .lora import checkpoint_state_uses_lora
 from .model import TextToLatentRFDiT
 from .quantization import parse_quantization_metadata, unflatten_quantized_state_dict
@@ -400,6 +401,37 @@ class InferenceDefaults:
             max_clip_frames=sampling.get("max_clip_frames", SamplingConfig.max_clip_frames),
             min_frames=sampling.get("min_frames", SamplingConfig.min_frames),
         )
+
+
+def load_model_in_dtype(
+    checkpoint_path: str | Path, *, device: str | torch.device, dtype: torch.dtype
+) -> tuple[TextToLatentRFDiT, InferenceDefaults]:
+    """Load a checkpoint as an inference model in ``dtype`` on ``device``.
+
+    The model is built on the CPU with the stored weights and cast there, so the target
+    device never holds a copy in the stored precision: moving first and casting afterwards
+    briefly needs the memory of both copies on the device.
+
+    Args:
+        checkpoint_path (str | Path): A ``.safetensors`` export or a ``.pt`` training
+            checkpoint.
+        device (str | torch.device): Device to run the model on.
+        dtype (torch.dtype): Floating-point dtype of the weights; integer tensors (packed
+            weights of a quantized model) keep their dtype.
+
+    Returns:
+        tuple[TextToLatentRFDiT, InferenceDefaults]: The model in eval mode, and the limits
+        its checkpoint was trained with (read for the model family of the checkpoint).
+    """
+    loaded = load_checkpoint(checkpoint_path)
+    target_device = torch.device(device)
+    model = build_model(loaded)
+    if target_device.type != "cpu":
+        # Cast floating-point weights on CPU first so the target device never holds
+        # both the stored-precision copy and the cast copy simultaneously.
+        move_module(model, device=torch.device("cpu"), dtype=dtype)
+    move_module(model, device=target_device, dtype=dtype).eval()
+    return model, InferenceDefaults.from_train_config(loaded.train_config, v4=model.is_v4)
 
 
 def meanflow_supports_voice_caption(model_cfg, train_cfg) -> bool:
